@@ -1150,6 +1150,7 @@ typedef struct S5M2Fb {
     DisplaySurface *ds;
     uint32_t *pixels;
     MemoryRegion *camera_ram;
+    uint64_t lcd_plane;
     const uint32_t *lcd_regs;
     uint32_t *preview;
 } S5M2Fb;
@@ -1286,7 +1287,7 @@ static uint32_t s5m2_lcd_ycbcr(unsigned y, const uint8_t *pair)
 
 static void s5m2_fb_camera_scanout(S5M2Fb *fb)
 {
-    const uint64_t plane_offset = S5M2_RTOS_LCD_PLANE - S5M2_RAM_BASE;
+    const uint64_t plane_offset = fb->lcd_plane - S5M2_RAM_BASE;
     uint64_t size = memory_region_size(fb->camera_ram);
     uint8_t *ram = memory_region_get_ram_ptr(fb->camera_ram);
     const uint8_t *plane;
@@ -4457,13 +4458,11 @@ static void s5m2_stage_rtos_payload(S5M2MachineState *s, const char *path,
     g_autofree char *checksum = NULL;
     FILE *input;
     size_t size = S5M2_PAYLOAD_SIZE;
+    size_t unpacked_size = S5M2_PAYLOAD_UNPACKED_SIZE;
+    size_t descriptor_offset = S5M2_PAYLOAD_DESCRIPTOR;
+    const char *stock_hash =
+        "674d5c8fe928b413655d4014e9f62bd4fdaa32c8dc6746c7ffa5c6c1b2a2c622";
     long offset = 0;
-
-    if (S5M2_RAM_BASE + machine->ram_size <
-        S5M2_PAYLOAD_DEST + S5M2_PAYLOAD_UNPACKED_SIZE) {
-        error_report("s5m2: RAM is too small for the RTOS payload; use -m 512M");
-        exit(1);
-    }
 
     input = fopen(path, "rb");
     if (!input) {
@@ -4487,11 +4486,28 @@ static void s5m2_stage_rtos_payload(S5M2MachineState *s, const char *path,
         /* The verified partition starts with the image and block lengths.
          * Older exports include an extra 0x200 bytes ahead of the block. */
         offset = S5M2_PAYLOAD_LEGACY_OFFSET;
-        if (fread(header, 1, sizeof(header), input) == sizeof(header) &&
-            ldl_le_p(header) == S5M2_PAYLOAD_UNPACKED_SIZE &&
-            ldl_le_p(header + 4) == S5M2_PAYLOAD_SIZE) {
-            offset = S5M2_PAYLOAD_OFFSET;
+        if (fread(header, 1, sizeof(header), input) == sizeof(header)) {
+            if (ldl_le_p(header) == 0x22694f0 &&
+                ldl_le_p(header + 4) == 0xe12385) {
+                /* V3.6 reads the boot descriptor at 0x400080040 and
+                 * publishes its AVIO layer 6 at a different DDR address. */
+                descriptor_offset = 0x80040;
+                s->fb.lcd_plane = 0x415cf0760ULL;
+                unpacked_size = ldl_le_p(header);
+                size = ldl_le_p(header + 4);
+                stock_hash =
+                    "fbd818a9e883418ccf8c3a5c0dee53cf4f72eeab14511ec8c1f989a710a19ade";
+                offset = S5M2_PAYLOAD_OFFSET;
+            } else if (ldl_le_p(header) == S5M2_PAYLOAD_UNPACKED_SIZE &&
+                       ldl_le_p(header + 4) == S5M2_PAYLOAD_SIZE) {
+                offset = S5M2_PAYLOAD_OFFSET;
+            }
         }
+    }
+    if (S5M2_RAM_BASE + machine->ram_size < S5M2_PAYLOAD_DEST + unpacked_size) {
+        fclose(input);
+        error_report("s5m2: RAM is too small for the RTOS payload; use -m 512M");
+        exit(1);
     }
     memory_region_init_rom(&s->rtos_payload, NULL, "s5m2.rtos-payload",
                            size, &error_fatal);
@@ -4505,20 +4521,19 @@ static void s5m2_stage_rtos_payload(S5M2MachineState *s, const char *path,
 
     payload = memory_region_get_ram_ptr(&s->rtos_payload);
     checksum = g_compute_checksum_for_data(G_CHECKSUM_SHA256, payload, size);
-    if (!raw_block && !g_str_equal(checksum,
-                     "674d5c8fe928b413655d4014e9f62bd4fdaa32c8dc6746c7ffa5c6c1b2a2c622")) {
-        error_report("s5m2: '%s' does not contain the V3.7 compress_pr block",
+    if (!raw_block && !g_str_equal(checksum, stock_hash)) {
+        error_report("s5m2: '%s' does not contain a recognized stock compress_pr block",
                      path);
         exit(1);
     }
 
     memory_region_add_subregion_overlap(get_system_memory(), S5M2_PAYLOAD_SOURCE,
                                         &s->rtos_payload, 1);
-    descriptor += S5M2_PAYLOAD_DESCRIPTOR;
-    stl_le_p(descriptor, S5M2_PAYLOAD_UNPACKED_SIZE);
+    descriptor += descriptor_offset;
+    stl_le_p(descriptor, unpacked_size);
     stl_le_p(descriptor + 4, size);
     descriptor[8] = 0; /* The RTOS must decompress the payload. */
-    info_report("s5m2: staged V3.7 RTOS LZ4 payload from %s", path);
+    info_report("s5m2: staged RTOS LZ4 payload from %s", path);
     if (raw_block) {
         info_report("s5m2: custom RTOS block SHA-256 %s", checksum);
     }
@@ -4967,6 +4982,7 @@ static void s5m2_init(MachineState *machine)
     const char *battery_adc = getenv("S5M2_BATTERY_ADC");
     unsigned int sample = 840;
 
+    s->fb.lcd_plane = S5M2_RTOS_LCD_PLANE;
     if (battery_adc && (qemu_strtoui(battery_adc, NULL, 0, &sample) ||
                         sample > 0x3ff)) {
         error_report("s5m2: S5M2_BATTERY_ADC must be an integer from 0 to 1023");

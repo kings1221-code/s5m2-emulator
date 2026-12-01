@@ -34,6 +34,20 @@
 
 图形路径中，原厂应用提交图形命令，虚拟 GC355 执行已实现的 OpenVG 操作，LCD 使用固件当前活动表面的地址、步长及图层属性做扫描输出。回放另外经过 SDHCI/ADMA、JPEG 解码、Y/C 平面及 RSZ 缩放。键鼠事件则通过模拟的 GPIO、Micon 和方向键 ADC 送入固件的键盘扫描流程。
 
+## 启动原版 V3.6
+
+准备本地的 DC-S5M2 原版 `S5m2_V36.bin`，用下列命令创建新的运行目录。准备工具先核对整包 SHA-256，再从同一包提取 RTOS、Linux、两段根文件系统与设备树，生成相机启动用的 NAND。硬件模型使用 V3.6 对应的 RTOS 参数块和 LCD 图层位置。相机的 Firmware Version 页面实测显示 `Ver.3.61`。
+
+```sh
+python3 emulator/tools/prepare-v36.py /path/to/S5m2_V36.bin work/v36
+d=work/v36
+./emulator/run.sh --kernel "$d/kernel.bin" --camera-ui --dtb "$d/camera.dtb" \
+  --rootfs1 "$d/rfs1.image" --rootfs2 "$d/rfs2.image" --rtos "$d/rtos.bin" \
+  --rtos-payload "$d/06_compress_pr.bin" --nand-raw "$d/nand.raw"
+```
+
+用 `--sd-image` 挂载卡槽 1 的卡镜像。该入口沿用相机模式的四核引导与设备树适配，直接装入内核与 RTOS。
+
 ## 回归选择
 
 从仓库根运行 `python3 emulator/tools/prepare-runtime.py`，或启动一次原厂界面，准备好 `work/nand/v37-rebuilt.raw` 和 `work/dec/all/06_compress_pr.bin`。板级 QTest 与裸机冒烟可以在构建完成后独立运行。

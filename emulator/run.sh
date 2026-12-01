@@ -276,7 +276,7 @@ full|kernel)
     fi
     if [[ -n "$RTOS_PAYLOAD" ]]; then
         if [[ -z "${S5M2_RTOS:-}" || ! -f "$RTOS_PAYLOAD" ]]; then
-            echo "ERROR: --rtos-payload requires an RTOS image and a local V3.7 compress_pr component" >&2
+            echo "ERROR: --rtos-payload requires an RTOS image and a local stock compress_pr component" >&2
             exit 1
         fi
         export S5M2_RTOS_PAYLOAD="$RTOS_PAYLOAD"

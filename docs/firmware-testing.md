@@ -22,6 +22,8 @@ python3 tools/patch_image.py work/nand/v37-rebuilt.raw work/nand/v37-menu.raw \
 
 首次提示应变为 `QEMU test: set time zone`。完成首次设置，进入 `Card/File` 后，原来的双卡槽菜单项应变为 `QEMU Test: Card Slot Menu`。这两处一处是启动提示，一处需要实际进入菜单，均可通过当前 LCD 输出验证。 [补丁时区页](img/s5m2-timezone-patched.png) · [补丁卡槽菜单](img/s5m2-card-menu-patched.png)
 
+迁移验收使用同一组八色色条分别冷启动上述两张 NAND。QMP 取得的两张 960×640 首屏分别与随库的原版、补丁参考图逐像素一致，两次实际输出之间有 10,883 个像素不同。复测时使用项目首页的色条顺序与格式，再比较相同页面。
+
 ## 在客户机物理内存验证 RTOS 补丁
 
 ```sh

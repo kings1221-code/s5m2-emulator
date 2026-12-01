@@ -7,6 +7,8 @@
 #   ./emulator/run.sh --camera                 # boot V3.7 Linux and the three RTOS cores
 #   ./emulator/run.sh --camera-ui              # open the interactive camera from v37-rebuilt.raw
 #   ./emulator/run.sh --camera-ui --nand-raw FILE # open a modified NAND image
+#   ./emulator/run.sh --camera-ui --nand-raw FILE --nand-writeback # retain guest NAND writes
+#   ./emulator/run.sh --camera-ui --nand-raw FILE --boot-from-nand # load installed boot components
 #   ./emulator/run.sh --camera-ui --preview-rgb FILE # use a 960x640 RGB24 frame for preview
 #   ./emulator/run.sh --camera-ui --sd-image FILE # attach a writable raw card image to slot 1
 #   ./emulator/run.sh --camera-ui --sd-image2 FILE # attach a writable raw card image to slot 2
@@ -59,6 +61,9 @@ RTOS="${S5M2_RTOS:-}"
 RTOS_PAYLOAD="${S5M2_RTOS_PAYLOAD:-}"
 RTOS_LZ4="${S5M2_RTOS_LZ4:-}"
 NAND_RAW="${S5M2_NAND_RAW:-}"
+NAND_WRITEBACK=0
+BOOT_FROM_NAND=0
+NAND_BOOT_TMP=""
 PREVIEW_RGB=""
 ROOTFS1=""
 ROOTFS2=""
@@ -79,6 +84,8 @@ while [[ $# -gt 0 ]]; do
         --rtos-payload) RTOS_PAYLOAD="$2"; shift 2 ;;
         --rtos-lz4) RTOS_LZ4="$2"; shift 2 ;;
         --nand-raw) NAND_RAW="$2"; shift 2 ;;
+        --nand-writeback) NAND_WRITEBACK=1; shift ;;
+        --boot-from-nand) BOOT_FROM_NAND=1; shift ;;
         --preview-rgb) PREVIEW_RGB="$2"; shift 2 ;;
         --sd-image|--sd-image2)
             sd_image="${2:-}"
@@ -105,7 +112,7 @@ while [[ $# -gt 0 ]]; do
         --smoke)  MODE="smoke"; shift ;;
         --timeout) TIMEOUT="$2"; shift 2 ;;
         --qemu-args) shift; while [[ $# -gt 0 && "$1" != --* ]]; do QEMU_EXTRA+=("$1"); shift; done ;;
-        -h|--help) sed -n '2,35p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,37p' "$0"; exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 1 ;;
     esac
 done
@@ -118,6 +125,34 @@ if [[ -n "$PREVIEW_RGB" ]]; then
         exit 1
     }
     export S5M2_PREVIEW_RGB="$PREVIEW_RGB"
+fi
+
+if [[ "$NAND_WRITEBACK" == "1" ]]; then
+    [[ -n "$NAND_RAW" && -f "$NAND_RAW" && -w "$NAND_RAW" &&
+       "$MODE" != "smoke" && "$MODE" != "uart" ]] || {
+        echo "ERROR: --nand-writeback requires an explicit writable NAND image" >&2
+        exit 1
+    }
+    export S5M2_NAND_WRITEBACK=1
+fi
+
+if [[ "$BOOT_FROM_NAND" == "1" ]]; then
+    [[ "$MODE" == "camera-ui" && -n "$NAND_RAW" && -f "$NAND_RAW" &&
+       -z "$KERNEL" && -z "$DTB" && -z "$ROOTFS1" && -z "$ROOTFS2" &&
+       -z "$RTOS" && -z "$RTOS_PAYLOAD" && -z "$RTOS_LZ4" ]] || {
+        echo "ERROR: --boot-from-nand requires --camera-ui and an explicit NAND image; omit direct boot components" >&2
+        exit 1
+    }
+    NAND_BOOT_TMP="$(mktemp -d "${TMPDIR:-/tmp}/s5m2-nand.XXXXXX")"
+    trap 'rm -rf "$NAND_BOOT_TMP"' EXIT
+    boot_dir="$NAND_BOOT_TMP/boot"
+    python3 "$HERE/tools/prepare-nand-boot.py" "$NAND_RAW" "$boot_dir"
+    KERNEL="$boot_dir/kernel.bin"
+    DTB="$boot_dir/camera.dtb"
+    ROOTFS1="$boot_dir/rfs1.image"
+    ROOTFS2="$boot_dir/rfs2.image"
+    RTOS="$boot_dir/rtos.bin"
+    RTOS_PAYLOAD="$boot_dir/06_compress_pr.bin"
 fi
 
 if [[ "$MODE" == "camera-ui" ]]; then
@@ -180,6 +215,8 @@ run_with_timeout() {
         else
             wait "$pid"
         fi
+    elif [[ -n "$NAND_BOOT_TMP" ]]; then
+        "$@"
     else
         exec "$@"
     fi

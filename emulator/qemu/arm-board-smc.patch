@@ -1,0 +1,26 @@
+--- a/target/arm/cpu.h
++++ b/target/arm/cpu.h
+@@ -937,6 +937,10 @@
+      */
+     uint32_t psci_conduit;
+-
++
++    /* Optional board firmware services on the emulated SMC conduit. */
++    bool (*smc_handler)(struct ArchCPU *cpu, void *opaque);
++    void *smc_opaque;
++
+     /* For v8M, initial value of the Secure VTOR */
+     uint32_t init_svtor;
+     /* For v8M, initial value of the Non-secure VTOR */
+--- a/target/arm/helper.c
++++ b/target/arm/helper.c
+@@ -12057,4 +12057,9 @@
+     if (tcg_enabled() && arm_is_psci_call(cpu, cs->exception_index)) {
++        if (cs->exception_index == EXCP_SMC && cpu->smc_handler &&
++            cpu->smc_handler(cpu, cpu->smc_opaque)) {
++            qemu_log_mask(CPU_LOG_INT, "...handled as board SMC call\n");
++            return;
++        }
+         arm_handle_psci_call(cpu);
+         qemu_log_mask(CPU_LOG_INT, "...handled as PSCI call\n");
+         return;

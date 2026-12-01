@@ -22,6 +22,7 @@
 #include "qemu/osdep.h"
 #include "s5m2-jpeg.h"
 #include <math.h>
+#include <sys/mman.h>
 #include "qemu/bswap.h"
 #include "qemu/cutils.h"
 #include "qapi/error.h"
@@ -30,6 +31,7 @@
 #include "qemu/host-utils.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
+#include "qemu/notify.h"
 #include "qemu/units.h"
 #include "exec/address-spaces.h"
 #include "hw/boards.h"
@@ -329,6 +331,7 @@ static const uint32_t s5m2_rtos_tramp[] = {
 #define S5M2_NAND_RAW_PAGE    (S5M2_NAND_PAGE_SIZE + S5M2_NAND_SPARE_SIZE)
 #define S5M2_NAND_BLOCK_PAGES 64
 #define S5M2_NAND_PAGES       0x20000
+#define S5M2_NAND_RAW_SIZE    ((size_t)S5M2_NAND_PAGES * S5M2_NAND_RAW_PAGE)
 #define S5M2_NAND_BUFFER_BASE 0x18000000ULL
 #define S5M2_NAND_BUFFER_SIZE 0x10000
 #define S5M2_NAND_DMA_BASE    0x80000000ULL
@@ -725,6 +728,13 @@ static void s5m2_micon_reply(S5M2UsioUartState *s)
 
     switch (s->micon_request[0]) {
     case 0x03:
+        /* The sub-controller reports the installed USB charger firmware.
+         * Both stock V3.6 and V3.7 ship USBCHARGE 0x010a for board ID 8. */
+        response[1] = 0x08;
+        response[2] = 0x01;
+        response[4] = 0x0a;
+        size = 8;
+        break;
     case 0x0c:
     case 0x14:
     case 0x44:
@@ -1735,7 +1745,10 @@ typedef struct S5M2MachineState {
     MemoryRegion nand_buffer;
     MemoryRegion nand_cmd;
     MemoryRegion lens_gpio;
-    GMappedFile *nand_raw;
+    uint8_t *nand_raw;
+    int nand_fd;
+    bool nand_writeback;
+    Notifier nand_close;
     uint32_t nand_regs[S5M2_NAND_CMD_SIZE / sizeof(uint32_t)];
     uint32_t nand_status_ptr;
     uint32_t nand_thread[16];
@@ -1846,6 +1859,55 @@ static const MemoryRegionOps s5m2_sd_mode_ops = {
     .valid = { .min_access_size = 4, .max_access_size = 4 },
 };
 
+#define S5M2_SD_DMA_WINDOW_SIZE (2 * GiB)
+#define S5M2_SD_DMA_WINDOW_BUS  0x80000000ULL
+#define S5M2_SMC_REG_UPDATE    0x8200c001
+#define S5M2_SD_DMA_REG_MASK   0xfffffffc0ULL
+
+static bool s5m2_sd_dma_smc(ARMCPU *cpu, void *opaque)
+{
+    S5M2MachineState *s = opaque;
+    CPUARMState *env = &cpu->env;
+    unsigned slot;
+    uint64_t bank;
+
+    if (!is_a64(env) || env->xregs[0] != S5M2_SMC_REG_UPDATE) {
+        return false;
+    }
+
+    /* The firmware's SD driver encodes the low 31 bits in each ADMA
+     * descriptor and selects the UHS-I controller's DDR bank through the
+     * secure monitor. The two slots have distinct bank registers. */
+    switch (env->xregs[1]) {
+    case 0x140fc0d0:
+        slot = 0;
+        break;
+    case 0x140fc0f0:
+        slot = 1;
+        break;
+    default:
+        return false;
+    }
+
+    bank = env->xregs[2];
+    if (!s->sd_bus[slot] || env->xregs[3] ||
+        env->xregs[4] != S5M2_SD_DMA_REG_MASK ||
+        (bank != 0 && bank != S5M2_SD_DMA_WINDOW_SIZE)) {
+        env->xregs[0] = -2; /* Invalid parameters. */
+        return true;
+    }
+
+    memory_region_set_alias_offset(&s->sd_dma_ddr[slot],
+                                   S5M2_LOWRAM_BASE + bank);
+    env->xregs[0] = 0;
+    return true;
+}
+
+static void s5m2_sd_dma_reset(void *opaque)
+{
+    memory_region_set_alias_offset(opaque, S5M2_LOWRAM_BASE);
+}
+
 static void s5m2_create_sd_slots(S5M2MachineState *s, MemoryRegion *sysmem)
 {
     static const hwaddr base[] = { 0x19820000, 0x19824000 };
@@ -1861,8 +1923,7 @@ static void s5m2_create_sd_slots(S5M2MachineState *s, MemoryRegion *sysmem)
         }
         host = qdev_new(TYPE_SYSBUS_SDHCI);
         sysbus = SYS_BUS_DEVICE(host);
-        /* The stock driver stores ADMA descriptors in on-chip SRAM and uses
-         * bit 31 to address DDR transfer buffers on the peripheral bus. */
+        /* Descriptors are in on-chip SRAM. Only the DDR window is banked. */
         memory_region_init(&s->sd_dma[i], OBJECT(s),
                            i ? "sd2-dma" : "sd1-dma", 4 * GiB);
         memory_region_init_alias(&s->sd_dma_sram[i], OBJECT(s),
@@ -1872,9 +1933,10 @@ static void s5m2_create_sd_slots(S5M2MachineState *s, MemoryRegion *sysmem)
                                     &s->sd_dma_sram[i]);
         memory_region_init_alias(&s->sd_dma_ddr[i], OBJECT(s),
                                  i ? "sd2-ddr" : "sd1-ddr", sysmem,
-                                 S5M2_LOWRAM_BASE, 2 * GiB);
-        memory_region_add_subregion(&s->sd_dma[i], 0x80000000,
+                                 S5M2_LOWRAM_BASE, S5M2_SD_DMA_WINDOW_SIZE);
+        memory_region_add_subregion(&s->sd_dma[i], S5M2_SD_DMA_WINDOW_BUS,
                                     &s->sd_dma_ddr[i]);
+        qemu_register_reset(s5m2_sd_dma_reset, &s->sd_dma_ddr[i]);
         object_property_set_link(OBJECT(host), "dma", OBJECT(&s->sd_dma[i]),
                                  &error_abort);
         qdev_prop_set_uint8(host, "sd-spec-version", 3);
@@ -2003,7 +2065,7 @@ static bool s5m2_nand_transfer_pages(S5M2MachineState *s, uint32_t command,
         memset(buffer, 0xff, length);
     }
     if (s->nand_raw && column < raw_page && page < S5M2_NAND_PAGES) {
-        uint8_t *raw = (uint8_t *)g_mapped_file_get_contents(s->nand_raw);
+        uint8_t *raw = s->nand_raw;
         unsigned skip = s->nand_regs[0x100c / 4] & 0xff;
         unsigned skip_column = s->nand_regs[0x1010 / 4] & 0xffffff;
         unsigned before_skip = skip_column > column ?
@@ -2048,7 +2110,7 @@ static bool s5m2_nand_erase_block(S5M2MachineState *s)
     if (!s->nand_raw || page >= S5M2_NAND_PAGES) {
         return false;
     }
-    raw = (uint8_t *)g_mapped_file_get_contents(s->nand_raw);
+    raw = s->nand_raw;
     memset(raw + start * S5M2_NAND_RAW_PAGE, 0xff,
            S5M2_NAND_BLOCK_PAGES * S5M2_NAND_RAW_PAGE);
     return true;
@@ -2741,6 +2803,52 @@ static const MemoryRegionOps s5m2_nand_ops = {
     .valid = { .min_access_size = 4, .max_access_size = 4 },
 };
 
+static void s5m2_close_nand(Notifier *notifier, void *opaque)
+{
+    S5M2MachineState *s = container_of(notifier, S5M2MachineState, nand_close);
+
+    if (s->nand_writeback &&
+        qemu_msync(s->nand_raw, S5M2_NAND_RAW_SIZE, s->nand_fd) < 0) {
+        error_report("s5m2: cannot flush raw NAND: %s", strerror(errno));
+    }
+    munmap(s->nand_raw, S5M2_NAND_RAW_SIZE);
+    close(s->nand_fd);
+    s->nand_raw = NULL;
+}
+
+static void s5m2_open_nand(S5M2MachineState *s, const char *path)
+{
+    struct stat st;
+    int ret;
+
+    s->nand_writeback = getenv("S5M2_NAND_WRITEBACK") != NULL;
+    s->nand_fd = qemu_open_old(path, s->nand_writeback ? O_RDWR : O_RDONLY);
+    if (s->nand_fd < 0 || fstat(s->nand_fd, &st) < 0) {
+        error_report("s5m2: cannot open raw NAND %s: %s", path, strerror(errno));
+        exit(EXIT_FAILURE);
+    }
+    if (!S_ISREG(st.st_mode) || st.st_size != (off_t)S5M2_NAND_RAW_SIZE) {
+        error_report("s5m2: raw NAND must be a file with %u pages of %u+%u bytes",
+                     S5M2_NAND_PAGES, S5M2_NAND_PAGE_SIZE, S5M2_NAND_SPARE_SIZE);
+        exit(EXIT_FAILURE);
+    }
+    ret = qemu_lock_fd(s->nand_fd, 0, S5M2_NAND_RAW_SIZE, s->nand_writeback);
+    if (ret < 0) {
+        error_report("s5m2: cannot lock raw NAND %s: %s", path, strerror(-ret));
+        exit(EXIT_FAILURE);
+    }
+
+    s->nand_raw = mmap(NULL, S5M2_NAND_RAW_SIZE, PROT_READ | PROT_WRITE,
+                      s->nand_writeback ? MAP_SHARED : MAP_PRIVATE,
+                      s->nand_fd, 0);
+    if (s->nand_raw == MAP_FAILED) {
+        error_report("s5m2: cannot map raw NAND %s: %s", path, strerror(errno));
+        exit(EXIT_FAILURE);
+    }
+    s->nand_close.notify = s5m2_close_nand;
+    qemu_add_exit_notifier(&s->nand_close);
+}
+
 static void s5m2_create_nand_geometry(S5M2MachineState *s, MemoryRegion *sysmem)
 {
     uint8_t *layout;
@@ -2752,29 +2860,7 @@ static void s5m2_create_nand_geometry(S5M2MachineState *s, MemoryRegion *sysmem)
         const char *raw_path = getenv("S5M2_NAND_RAW");
 
         if (raw_path) {
-            g_autoptr(GError) error = NULL;
-            int fd = qemu_open_old(raw_path, O_RDONLY);
-
-            if (fd < 0) {
-                error_report("s5m2: cannot open raw NAND %s: %s", raw_path,
-                             strerror(errno));
-                exit(EXIT_FAILURE);
-            }
-            /* Keep guest programs and erases private to this QEMU process. */
-            s->nand_raw = g_mapped_file_new_from_fd(fd, true, &error);
-            close(fd);
-            if (!s->nand_raw) {
-                error_report("s5m2: cannot map raw NAND %s: %s", raw_path,
-                             error->message);
-                exit(EXIT_FAILURE);
-            }
-            if (g_mapped_file_get_length(s->nand_raw) !=
-                (S5M2_NAND_PAGE_SIZE + S5M2_NAND_SPARE_SIZE) * S5M2_NAND_PAGES) {
-                error_report("s5m2: raw NAND must contain %u pages of %u+%u bytes",
-                             S5M2_NAND_PAGES, S5M2_NAND_PAGE_SIZE,
-                             S5M2_NAND_SPARE_SIZE);
-                exit(EXIT_FAILURE);
-            }
+            s5m2_open_nand(s, raw_path);
         }
         memory_region_init_io(&s->nand_cmd, OBJECT(s), &s5m2_nand_ops, s,
                               "s5m2.nand-cmd", S5M2_NAND_CMD_SIZE);
@@ -5721,6 +5807,8 @@ static void s5m2_init(MachineState *machine)
         s->boot.loader_start = S5M2_KERNEL_LOAD;
         s->boot.board_id = -1;
         s->boot.psci_conduit = QEMU_PSCI_CONDUIT_SMC;
+        ARM_CPU(first_cpu)->smc_handler = s5m2_sd_dma_smc;
+        ARM_CPU(first_cpu)->smc_opaque = s;
         arm_load_kernel(ARM_CPU(first_cpu), machine, &s->boot);
     }
 }
@@ -5752,6 +5840,10 @@ static void s5m2_machine_finalize(Object *obj)
         qemu_free_irq(s->tdnr.irq[pipe]);
     }
     g_free(s->fb.preview);
+    if (s->nand_raw) {
+        qemu_remove_exit_notifier(&s->nand_close);
+        s5m2_close_nand(&s->nand_close, NULL);
+    }
 }
 
 static const TypeInfo s5m2_machine_type = {

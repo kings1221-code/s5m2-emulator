@@ -28,6 +28,16 @@ for required in configure subprojects/keycodemapdb/README \
 done
 
 echo "== installing board model into QEMU source =="
+smc_patch="$HERE/qemu/arm-board-smc.patch"
+(
+    cd "$QEMU_SOURCE"
+    if patch -p1 --forward --dry-run < "$smc_patch" >/dev/null 2>&1; then
+        patch -p1 --forward < "$smc_patch"
+    elif ! patch -p1 --reverse --dry-run < "$smc_patch" >/dev/null 2>&1; then
+        echo "ERROR: cannot apply the board SMC patch to $QEMU_SOURCE" >&2
+        exit 1
+    fi
+)
 for model in s5m2.c s5m2-jpeg.c s5m2-jpeg.h; do
     if ! cmp -s "$HERE/qemu/$model" "$QEMU_SOURCE/hw/arm/$model"; then
         cp "$HERE/qemu/$model" "$QEMU_SOURCE/hw/arm/$model"

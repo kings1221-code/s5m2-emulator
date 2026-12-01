@@ -29,8 +29,8 @@
 | ARM64 Linux 内核 | `0x403880000` | `--full` 的内核镜像装入点。两段 squashfs 分别装入 `0x4012a0000` 和 `0x4016a0000`，由 Linux 的 slram 驱动读取。 |
 | GICv3 | `0x0d000000`、`0x0d080000` | 分别为 Distributor 和 Redistributor 的基址。 |
 | USIO 串口 | `0x0e700010` | Linux 控制台 `ttyUSI0` 使用索引 1，可从串口日志确认内核已运行到 init。 |
-| NAND | `0x19800000` | 原厂程序从 NAND 读模块。页写入与块擦除作用于本次进程的私有映射。 |
-| SDHCI | `0x19820000`、`0x19824000` | 分别对应卡槽 1 和 2。原厂驱动通过 ADMA 读写卡镜像，写入会跨进程保留。 |
+| NAND | `0x19800000` | 原厂程序从 NAND 读模块。页写入与块擦除默认保留在当前进程，显式传入 `--nand-writeback` 时写回指定镜像。 |
+| SDHCI | `0x19820000`、`0x19824000` | 分别对应卡槽 1 和 2。ADMA 描述符位于片上 SRAM，数据窗口可由原厂驱动通过 SMC 在两段 2 GiB DDR 间切换。卡镜像写入会跨进程保留。 |
 
 图形路径中，原厂应用提交图形命令，虚拟 GC355 执行已实现的 OpenVG 操作，LCD 使用固件当前活动表面的地址、步长及图层属性做扫描输出。回放另外经过 SDHCI/ADMA、JPEG 解码、Y/C 平面及 RSZ 缩放。键鼠事件则通过模拟的 GPIO、Micon 和方向键 ADC 送入固件的键盘扫描流程。
 
@@ -48,6 +48,25 @@ d=work/v36
 
 用 `--sd-image` 挂载卡槽 1 的卡镜像。该入口沿用相机模式的四核引导与设备树适配，直接装入内核与 RTOS。
 
+## 用原厂菜单从 V3.6 升级到 V3.7
+
+先按上节准备 V3.6，再把原版 `S5m2_V37.bin` 放到虚拟 FAT32 卡的根目录。对 NAND 副本开启写回，在原厂菜单的 Setup → Others → Firmware Version → Firmware Update 中确认更新。
+
+```sh
+d=work/v36
+cp "$d/nand.raw" work/update-nand.raw
+./emulator/run.sh --kernel "$d/kernel.bin" --camera-ui --dtb "$d/camera.dtb" \
+  --rootfs1 "$d/rfs1.image" --rootfs2 "$d/rfs2.image" --rtos "$d/rtos.bin" \
+  --rtos-payload "$d/06_compress_pr.bin" --nand-raw work/update-nand.raw \
+  --nand-writeback --sd-image /path/to/v37-card.raw
+```
+
+安装写盘完成后退出 QEMU，再使用同一张 NAND 启动。启动器按 NAND 中的分区表和逻辑块映射提取 Linux、RTOS 和根文件系统。机身版本页实测显示 `Ver.3.74`。当前仍需要手动结束旧实例并重新启动。
+
+```sh
+./emulator/run.sh --camera-ui --nand-raw work/update-nand.raw --boot-from-nand
+```
+
 ## 回归选择
 
 从仓库根运行 `python3 emulator/tools/prepare-runtime.py`，或启动一次原厂界面，准备好 `work/nand/v37-rebuilt.raw` 和 `work/dec/all/06_compress_pr.bin`。板级 QTest 与裸机冒烟可以在构建完成后独立运行。
@@ -56,6 +75,8 @@ d=work/v36
 | --- | --- |
 | `./emulator/run.sh --smoke` | AArch64 裸机测试打印 `S5M2 MACHINE BOOT OK` |
 | `./emulator/run.sh --uart-test` | 串口模型测试打印 `UART MODEL OK` |
+| `python3 emulator/tests/sd-dma-window.py` | 两张卡的 DDR 窗口独立配置，机器复位恢复低段，标准 PSCI 调用正常 |
+| `python3 emulator/tests/nand-writeback.py` | 页写入和擦除可立即读回，写回模式将两类操作保存到文件 |
 | `python3 emulator/tests/lcd-pixels.py` | LCD 裁切、行距、色度、OSD 透明混合和边界像素符合预期 |
 | `python3 emulator/tests/isp-registers.py` | 两条影像管线的启停、复位、广播和 SRAM 访问通过 |
 | `python3 emulator/tests/jpeg-encode.py` | 输入像素能编码至指定缓冲，估长、解码颜色和完成中断通过 |

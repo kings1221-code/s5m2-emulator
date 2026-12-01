@@ -42,7 +42,7 @@ python3 emulator/tools/make-sd-card.py --photo emulator/tests/fixtures/P1000001.
 ./emulator/run.sh --camera-ui --sd-image work/nand/playback.raw
 ```
 
-进入取景后按 Backspace。固件从卡中读取 `DCIM/100_PANA/P1000001.JPG`，回放页显示山峰、`AMBER SUN`、文件号 `100-0001` 和计数 `1/1`。再按一次 Backspace 返回。可用自己的基线 JPEG 替换命令中的样图，或省略 `--photo` 生成空卡。`--sd-image2` 可以挂载独立的第二张卡。虚拟卡写入会跨进程保留，当前进程对 NAND 的写入则在退出时丢弃。 [原厂回放截图](docs/img/s5m2-card-playback.png)
+进入取景后按 Backspace。固件从卡中读取 `DCIM/100_PANA/P1000001.JPG`，回放页显示山峰、`AMBER SUN`、文件号 `100-0001` 和计数 `1/1`。再按一次 Backspace 返回。可用自己的基线 JPEG 替换命令中的样图，或省略 `--photo` 生成空卡。`--sd-image2` 可以挂载独立的第二张卡。虚拟卡写入会跨进程保留，NAND 默认采用进程内写入，固件安装可对独立的镜像副本使用写回模式。 [原厂回放截图](docs/img/s5m2-card-playback.png)
 
 ### 给取景页提供固定画面
 
@@ -66,6 +66,7 @@ PY
 
 | 目的 | 入口 |
 | --- | --- |
+| 用原厂菜单安装 V3.7 并从目标 NAND 重启 | [V3.6 升级流程](emulator/README.md#用原厂菜单从-v36-升级到-v37) |
 | 换 NAND 或 RTOS、观察运行状态、保存屏幕 | [固件验证与运行观测](docs/firmware-testing.md) |
 | 构建、定位源码、跑硬件或菜单回归 | [模拟器开发手册](emulator/README.md) |
 | 查黑屏、菜单迟滞、无法回放，接手单拍调试 | [开发经验与拍照进度](docs/development-notes.md) |

@@ -9,6 +9,23 @@ python3 emulator/tools/prepare-runtime.py
 
 首次设置应显示 `Please set the time zone`。完成首次设置后，在扳手分类的 `Card/File` 页面可以看到 `Double Card Slot Function`。退出这个实例，再用相同配置运行补丁版。两次运行可附加相同的 `--preview-rgb` 和 `--sd-image` 参数。 [原版时区页](img/s5m2-timezone-stock.png)
 
+## 在原厂菜单验证机身电量
+
+`--camera-ui` 默认模拟装有一块电池、不带手柄的机身。原厂 V3.7 报告五格电。用同一张卡分别启动下面两次，输入是归一化 ADC 计数，范围为 0–1023。测量真机端电压或剩余容量需要另外标定。
+
+```sh
+./emulator/run.sh --camera-ui --sd-image /path/to/v37-card.raw
+S5M2_BATTERY_ADC=800 ./emulator/run.sh --camera-ui --sd-image /path/to/v37-card.raw
+```
+
+默认计数 840 在 SoC ADC2 上读为 840，UART5 副控制器的 ADC3 原始读数为 3100。V3.7 从 `0x4c` 回复读取大端 16 位数，再按 `floor(raw × 271 / 1000)` 换算。800 对应 2953，实测显示四格。研发时可直接检查两路外设的读数和空手柄通道。
+
+```sh
+python3 emulator/tests/body-battery.py
+```
+
+将原版 `S5m2_V37.bin` 放在卡根目录，从 Setup → Others → Firmware Version 进入 Firmware Update。用随库机身和同版本包复测，已在四格、五格两组看到 `Firmware version on the memory card is already installed.`，随后自动返回版本页。五格时也观察到 `File for firmware update cannot be found.`。该次完整读回卡上的包与原版相同。两类结果都只请求了更新文件的首个扇区。旧模型只有 SoC 端有电池读数，副控制器返回零，同一操作显示充电警告。
+
 ## 在两张原厂页面验证 NAND 资源补丁
 
 示例修改上述 V3.7 重建镜像中特定偏移的等长 UTF-16LE 资源，并将结果写入单独文件。其他 NAND 布局需要重新定位资源。

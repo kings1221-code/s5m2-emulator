@@ -23,6 +23,7 @@
 #include "s5m2-jpeg.h"
 #include <math.h>
 #include "qemu/bswap.h"
+#include "qemu/cutils.h"
 #include "qapi/error.h"
 #include "qapi/qmp/qlist.h"
 #include "qemu/error-report.h"
@@ -514,6 +515,7 @@ struct S5M2UsioUartState {
     unsigned rx_head, rx_tail;
     uint8_t micon_request[8];
     unsigned micon_request_len;
+    uint16_t body_battery_adc;
     QemuInputHandlerState *micon_keys;
     uint16_t keys_down;
     uint16_t keys_pending;
@@ -747,6 +749,7 @@ static void s5m2_micon_reply(S5M2UsioUartState *s)
             for (unsigned i = 0; i < ARRAY_SIZE(adc_inputs); i++) {
                 stw_be_p(response + 1 + 2 * i, adc_inputs[i]);
             }
+            stw_be_p(response + 1 + 2 * 3, s->body_battery_adc);
             stw_be_p(response + 1 + 2 * 5, s5m2_mode_dial[s->mode_dial].adc5);
             stw_be_p(response + 1 + 2 * 7, s5m2_mode_dial[s->mode_dial].adc7);
             /* The drive dial's ADC 12 detents are single (0) and burst (0x270). */
@@ -1637,6 +1640,7 @@ typedef struct S5M2Adc {
     MemoryRegion mmio;
     qemu_irq irq;
     uint32_t regs[0x38 / sizeof(uint32_t)];
+    uint16_t battery_sample;
 } S5M2Adc;
 
 enum {
@@ -2102,9 +2106,9 @@ static void s5m2_nand_write(void *opaque, hwaddr off, uint64_t value,
 static void s5m2_adc_complete(S5M2Adc *adc)
 {
     uint32_t channels = adc->regs[0] & 0xff;
-    static const uint16_t input[8] = {
+    const uint16_t input[8] = {
         [0] = 0x206, /* Thermistor, 298 K in the firmware's ADC table. */
-        [2] = 0x320, /* Virtual battery input in raw ADC units. */
+        [2] = adc->battery_sample,
         [3] = 0x206, /* Temperature input used by the overheat monitor. */
         [4] = 0x206, /* Temperature input used by the overheat monitor. */
     };
@@ -4810,6 +4814,9 @@ static void s5m2_create_uarts(S5M2MachineState *s)
         sysbus_realize_and_unref(sbd, &error_fatal);
         if (i == S5M2_MICON_UART) {
             s->micon_uart = S5M2_USIO_UART(dev);
+            /* V3.7 converts this wire reading to floor(raw * 271 / 1000). */
+            s->micon_uart->body_battery_adc =
+                DIV_ROUND_UP(s->adc.battery_sample * 1000U, 271U);
         }
         sysbus_mmio_map(sbd, 0, S5M2_UART_BASE + i * S5M2_UART_STRIDE);
         sysbus_connect_irq(sbd, 0,
@@ -4957,6 +4964,16 @@ static void s5m2_init(MachineState *machine)
     const char *rtos_payload = getenv("S5M2_RTOS_PAYLOAD");
     const char *rtos_lz4 = getenv("S5M2_RTOS_LZ4");
     const char *fw_trace = getenv("S5M2_FW_TRACE");
+    const char *battery_adc = getenv("S5M2_BATTERY_ADC");
+    unsigned int sample = 840;
+
+    if (battery_adc && (qemu_strtoui(battery_adc, NULL, 0, &sample) ||
+                        sample > 0x3ff)) {
+        error_report("s5m2: S5M2_BATTERY_ADC must be an integer from 0 to 1023");
+        exit(EXIT_FAILURE);
+    }
+    s->adc.battery_sample = sample;
+    info_report("s5m2: body battery sample = %u (SoC ADC2 and Micon ADC3)", sample);
 
     if (rtos_payload && rtos_lz4) {
         error_report("s5m2: select one RTOS payload source");

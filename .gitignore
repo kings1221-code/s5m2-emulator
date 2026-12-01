@@ -1,0 +1,5 @@
+/work/
+/firmware/S5m2_V37.bin
+__pycache__/
+*.py[cod]
+.DS_Store

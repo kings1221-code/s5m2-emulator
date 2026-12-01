@@ -1,0 +1,9 @@
+*.bin binary
+*.bin.part-* binary
+*.image binary
+*.dtb binary
+*.gz binary
+*.xz binary
+*.bz2 binary
+*.png binary
+*.JPG binary

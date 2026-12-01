@@ -1,0 +1,45 @@
+# 模拟器开发手册
+
+以下路径和命令以仓库根目录为起点。首次使用先按[项目首页](../README.md)完成宿主依赖安装、构建和首次启动。
+
+## 源码与运行数据
+
+| 路径 | 用途 |
+| --- | --- |
+| [qemu/s5m2.c](qemu/s5m2.c) | 注册 `s5m2` 机器，建立核、内存和中断控制器，实现 UART、NAND/SD、LCD、Micon 键扫、同步及影像单元等板级行为 |
+| [qemu/s5m2-jpeg.c](qemu/s5m2-jpeg.c) | 处理客户机的 JPEG 表、DMA 缓冲和编解码请求 |
+| [build.sh](build.sh)、[run.sh](run.sh) | 准备并编译机器模型，按所选模式组装宿主 QEMU 参数与固件输入 |
+| [tools](tools)、[tests](tests) | 准备 DTB、NAND、卡和 RTOS，观测固件，驱动 QTest、QMP 和端到端 LCD 回归 |
+| [plugins](plugins) | TCG 运行观测插件的 C 源码，可按需针对当前 QEMU 编译 |
+| [vendor](../vendor) | 构建用的固定版本上游源码与子项目 |
+| `firmware/` | 完整 V3.7 更新包的三个 Git 分片和哈希清单，初始化后在此目录还原原包 |
+| `artifacts/ram/` | 启动用的 Linux、设备树、根文件系统和 RTOS 镜像 |
+| `work/` | 当前检出生成的构建目录、NAND、虚拟卡、替换后的组件、日志与截图 |
+
+构建脚本校验并展开随库源码，向 QEMU 源码树的 `hw/arm/` 安装本仓库的机器模型，再生成 `work/qemu-s5m2/build/qemu-system-aarch64`。修改 `emulator/qemu/` 下的源文件后重复执行 `./emulator/build.sh` 即可增量编译。修改编译配置可用 `./emulator/build.sh --configure`。要使用单独的已准备源码树，设置 `QEMU_SOURCE`。更多来源信息见 [vendor 说明](../vendor/README.md)。
+
+## 机器启动与固件布局
+
+`--camera-ui` 中，Linux 4.19 占一个 Cortex-A53 核和 160 MiB 内存，三个核运行 T-Kernel。内核、两段根文件系统和基础 RTOS 从本地镜像装载，设备树按仿真配置生成。相机应用和五个后续模块使用 V3.7 更新组件及重建的 NAND。相机页使用 4 GiB 物理 DDR，范围 `0x400000000–0x4ffffffff`。其中 55 MiB 单独映射，余下空间对应 QEMU 的 `-m 4041M`。
+
+图形路径中，原厂应用提交图形命令，虚拟 GC355 执行已实现的 OpenVG 操作，LCD 使用固件当前活动表面的地址、步长及图层属性做扫描输出。回放另外经过 SDHCI/ADMA、JPEG 解码、Y/C 平面及 RSZ 缩放。键鼠事件则通过模拟的 GPIO、Micon 和方向键 ADC 送入固件的键盘扫描流程。
+
+## 回归选择
+
+从仓库根运行 `python3 emulator/tools/prepare-runtime.py`，或启动一次原厂界面，准备好 `work/nand/v37-rebuilt.raw` 和 `work/dec/all/06_compress_pr.bin`。板级 QTest 与裸机冒烟可以在构建完成后独立运行。
+
+| 命令 | 可观察的通过条件 |
+| --- | --- |
+| `./emulator/run.sh --smoke` | AArch64 裸机测试打印 `S5M2 MACHINE BOOT OK` |
+| `./emulator/run.sh --uart-test` | 串口模型测试打印 `UART MODEL OK` |
+| `python3 emulator/tests/lcd-pixels.py` | LCD 裁切、行距、色度、OSD 透明混合和边界像素符合预期 |
+| `python3 emulator/tests/isp-registers.py` | 两条影像管线的启停、复位、广播和 SRAM 访问通过 |
+| `python3 emulator/tests/jpeg-encode.py` | 输入像素能编码至指定缓冲，估长、解码颜色和完成中断通过 |
+| `python3 emulator/tests/tdnr-frames.py` | 三种帧尺寸在两个平面的 DMA 数据、范围和完成事件通过 |
+| `python3 emulator/tests/camera-ui.py` | 固件冷启动，鼠标滚轮改时钟、左右键确认或返回，曝光 P 改为 A，回放样图通过像素比对，最后返回取景 |
+| `python3 emulator/tests/camera-ui.py --check-tdnr` | 在上述菜单流程外，用固定字节图案触发 TDNR，核对原厂任务收到所需的管线 0 完成回调 |
+| `python3 emulator/tools/verify-rtos-patch.py` | 重打包后在运行中读回修改的 RTOS 字符串 |
+
+`camera-ui.py` 使用无窗口实例，单独建临时卡，结束后释放自己的进程。分阶段截图、QEMU 输出和独立串口日志默认保存在 `work/lcd-tests/run-*/`。`--output-dir` 可把不同分支结果分开。`--boot-timeout`、`--step-timeout` 单位为秒。遇到无响应先看最后一张截图和同一次运行的日志。 [界面回归实现](tests/camera-ui.py)
+
+需要观察 Linux 或 RTOS 时，可在终端运行 `./emulator/run.sh --camera --display none`。只看 Linux 引导可运行 `./emulator/run.sh --full --timeout 20`。默认串口追加到 `work/qemu-s5m2/run.log`，用 `S5M2_LOG` 可按运行分别记录。观察 LCD 或做菜单操作时用 `--camera-ui`。 [运行观测示例](../docs/firmware-testing.md)

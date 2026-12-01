@@ -25,7 +25,7 @@ cc -shared -fPIC -O2 -undefined dynamic_lookup \
 | `ktrace.c` | 从内核入口 `0x10F938020` 开始记录 |
 | `callers.c` | 记录进入某 TB 时的 `x30`/`x0`/`sp` + 最近历史 |
 | `multi.c` | 多点采样 `x30`/`sp` 和 `[sp+0x10]` |
-| `tbreg.c` | 在指定 TB 读全部寄存器 |
+| `tbreg.c` | 进入指定 TB 时读取 `x0`、`x1`、`x29`、`x30`、`sp`、`pc`，并打印最近 12 个 TB |
 | `cond.c` | 条件断点：只在 `x30 == 0` 时输出 |
 | `svc.c` | **T-Kernel 系统调用追踪**：在 `0x10F95A784`（`blr x16`）记录 `x16` 目标与 `x0..x3`，只在参数变化时输出 |
 | `mmiohot.c` | 按物理地址统计 RTOS 的 MMIO 访问次数，定期输出 top 24 |
@@ -44,8 +44,7 @@ cc -shared -fPIC -O2 -undefined dynamic_lookup \
    精确到单条指令时用 `qemu_plugin_register_vcpu_insn_exec_cb`
    （`svc.c` 就是这么拿到 `blr x16` 的目标的）。
 
-3. **`QEMU_PLUGIN_CB_R_REGS` 只在 TB 级回调上工作**，在指令级
-   （`INSN_EXEC`）上不会触发 —— 这是能不能读到寄存器的关键。
+3. 读取寄存器时，注册执行回调要声明 `QEMU_PLUGIN_CB_R_REGS`。需要精确到一条指令时可参照 [regwatch.c](regwatch.c) 注册指令级回调。QEMU 9.2.4 会把读出的字节追加到 `GByteArray`。连续采样多个寄存器时，每次读取前先清空缓冲区，再按返回的长度取值。
 
 ## 参考
 

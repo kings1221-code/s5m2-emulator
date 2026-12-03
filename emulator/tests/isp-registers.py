@@ -324,6 +324,18 @@ def check_still_rsz(q):
     q(f'writel {blend + 0x18:#x} 1')
     assert q(f'readl {pending:#x}') & irq == 0
 
+    # The embedded thumbnail uses pre-reduction by eight.
+    q(f'writel {core + 0x10:#x} 0x1800')
+    q(f'writel {core + 0x14:#x} 0x1000')
+    q(f'writel {core + 0x20:#x} 3')
+    q(f'writel {source + 4:#x} 0x801')
+    assert q(f'readl {source + 4:#x}') == 0x802
+    assert q(f'readl {source + 0x1c:#x}') == 0x10
+    for row, samples in enumerate(source_rows[::2]):
+        expected = bytes(samples[i] >> 2 for i in (0, 3, 6, 7))
+        got = q(f'read {y + row * pitch:#x} 4').to_bytes(4, 'big')
+        assert got == expected
+
 
 def check_sensor_receiver(q, qmp):
     control = 0x16000408

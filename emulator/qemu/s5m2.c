@@ -4875,7 +4875,7 @@ static bool s5m2_rsz_convert(S5M2MachineState *s, unsigned input, unsigned outpu
      * reduction. Both modes use separate Y and interleaved CbCr planes. */
     if (!iw || !ih || !ow || !oh || iw > 0x3fff || ih > 0x3fff ||
         ow > 0x3fff || oh > 0x3fff || ((iw | ow) & 1) ||
-        source_format > 1 || target_format > 1 || reduce > 1 ||
+        source_format > 1 || target_format > 1 || reduce > (still_tile ? 3 : 1) ||
         !step_x || !step_y || step_x > 0xffff || step_y > 0xffff ||
         RSZ_REG(core, RSZ_TRIM_X) || RSZ_REG(core, RSZ_TRIM_Y)) {
         return false;

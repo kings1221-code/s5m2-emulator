@@ -134,13 +134,17 @@ def launch(firmware, headless, settings_path):
     screenshot = output / "menu.ppm"
     with profile_lock(settings_path), tempfile.TemporaryDirectory(prefix="s5m2-launch.", dir="/tmp") as temp:
         scratch = Path(temp)
-        eeprom = load_profile(settings_path, digest)
+        eeprom, rtc_offset = load_profile(settings_path, digest)
         if eeprom is not None:
             restore_nand(nand, scratch / "nand.raw", eeprom)
             nand = scratch / "nand.raw"
             print(f"已将设置载入本次 NAND：{settings_path}", flush=True)
         eeprom_output = scratch / "eeprom.bin"
+        rtc_output = scratch / "rtc.txt"
         env["S5M2_EEPROM_OW_OUT"] = str(eeprom_output)
+        env["S5M2_RTC_OUT"] = str(rtc_output)
+        if rtc_offset is not None:
+            env["S5M2_RTC_OFFSET"] = str(rtc_offset)
         qmp_socket = scratch / "qmp"
         display = ["--display", "none"] if headless else []
         with log.open("wb") as console:
@@ -175,7 +179,9 @@ def launch(firmware, headless, settings_path):
             stop(vm)
             if ready:
                 try:
-                    save_profile(settings_path, digest, eeprom_output.read_bytes())
+                    rtc = rtc_output.read_text().strip()
+                    save_profile(settings_path, digest, eeprom_output.read_bytes(),
+                                 int(rtc) if rtc else None)
                 except (OSError, ValueError) as error:
                     raise RuntimeError(f"未能保存相机设置：{error}\n启动日志：{log}") from error
                 print(f"已保存相机设置：{settings_path}", flush=True)
@@ -186,7 +192,7 @@ def main():
     parser.add_argument("firmware", nargs="?", type=Path,
                         help="DC-S5M2 更新包或完整原始 NAND，默认使用随仓库提供的 V3.7")
     parser.add_argument("--headless", action="store_true", help="使用无窗口模式验证启动")
-    parser.add_argument("--settings", type=Path, help="指定 EEPROM 设置文件的保存和载入路径")
+    parser.add_argument("--settings", type=Path, help="指定 EEPROM 和 RTC 设置的保存和载入路径")
     args = parser.parse_args()
     try:
         return launch(args.firmware.resolve() if args.firmware else None, args.headless,

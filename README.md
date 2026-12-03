@@ -24,14 +24,14 @@
 
 正常退出时，启动器将固件的 128 KiB EEPROM 设置区保存为独立的 `.eep` 文件。默认固件使用 `work/settings/stock-v37.eep`，指定固件按文件内容分别保存。下次启动时，启动器核对固件指纹和设置校验值，把设置回填到本次虚拟 NAND 副本的 EEPROM A/B 两区。固件会在开机时读取这两个区。
 
+同一份 `.eep` 文件也保存相机时钟。日期和时间由 Sub Micon RTC 恢复，模拟器关闭期间时钟继续走时。旧版 `.eep` 可以直接载入，保存一次时钟设定后就会记录 RTC。
+
 可以用 `--settings` 为同一固件建立另一份设置。例如在本仓库根目录运行：
 
 ```sh
 ./launch-camera.command --settings work/settings/studio.eep
 ./launch-firmware.command "/path/to/S5m2_V36.bin" --settings work/settings/v36-lab.eep
 ```
-
-语言已验证可通过 NAND 副本跨冷启动恢复。当前虚拟硬件在冷启动时仍会出现时区和时钟提示，脚本会继续自动处理。
 
 ## 手动启动
 

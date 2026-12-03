@@ -1,4 +1,4 @@
-"""Store the overwrite EEPROM and restore it to the virtual NAND's A/B banks."""
+"""Store the camera EEPROM and Micon RTC for a firmware profile."""
 
 from contextlib import contextmanager
 import fcntl
@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 from runpy import run_path
 from shutil import copyfile
+from struct import Struct
 import tempfile
 
 
@@ -19,6 +20,8 @@ NAND_SIZE = NAND["BLOCK_COUNT"] * NAND["RAW_BLOCK_SIZE"]
 # V3.6 and V3.7 place eep_ow_a/b at logical NAND offsets 0x6220000/0x6240000.
 EEPROM_BANKS = (0x6220000 // EEPROM_SIZE, 0x6240000 // EEPROM_SIZE)
 MAGIC = b"S5M2EEP1"
+MAGIC_RTC = b"S5M2EEP2"
+RTC_OFFSET = Struct("<q")
 
 
 def firmware_digest(path):
@@ -42,25 +45,30 @@ def profile_lock(path):
 
 def load_profile(path, digest):
     if not path.exists():
-        return None
+        return None, None
     data = path.read_bytes()
-    header = MAGIC + digest
-    if not data.startswith(header):
+    magic = data[:len(MAGIC)]
+    header = magic + digest
+    if magic not in (MAGIC, MAGIC_RTC) or not data.startswith(header):
         raise ValueError(f"设置文件的格式或固件指纹不匹配：{path}")
     checksum = data[len(header):len(header) + 32]
-    eeprom = data[len(header) + 32:]
-    if len(eeprom) != EEPROM_SIZE or sha256(eeprom).digest() != checksum:
+    payload = data[len(header) + 32:]
+    rtc_size = RTC_OFFSET.size if magic == MAGIC_RTC else 0
+    if len(payload) != EEPROM_SIZE + rtc_size or sha256(payload).digest() != checksum:
         raise ValueError(f"设置文件校验失败：{path}")
-    return eeprom
+    rtc_offset = RTC_OFFSET.unpack_from(payload, EEPROM_SIZE)[0] if rtc_size else None
+    return payload[:EEPROM_SIZE], rtc_offset
 
 
-def save_profile(path, digest, eeprom):
+def save_profile(path, digest, eeprom, rtc_offset):
     if len(eeprom) != EEPROM_SIZE or not any(eeprom):
         raise ValueError("模拟器未导出有效的 EEPROM 设置区")
+    magic = MAGIC if rtc_offset is None else MAGIC_RTC
+    payload = eeprom if rtc_offset is None else eeprom + RTC_OFFSET.pack(rtc_offset)
     with tempfile.TemporaryDirectory(dir=path.parent) as scratch:
         pending = Path(scratch) / "profile"
         with pending.open("wb") as out:
-            out.write(MAGIC + digest + sha256(eeprom).digest() + eeprom)
+            out.write(magic + digest + sha256(payload).digest() + payload)
             out.flush()
             os.fsync(out.fileno())
         pending.replace(path)

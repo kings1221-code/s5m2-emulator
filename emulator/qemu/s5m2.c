@@ -503,6 +503,11 @@ OBJECT_DECLARE_SIMPLE_TYPE(S5M2UsioUartState, S5M2_USIO_UART)
 #define MLB_USIO_FCR_FTIE   (1u << 9)
 #define MLB_USIO_FCR_FDRQ   (1u << 10)
 
+typedef struct S5M2MiconRtc {
+    bool valid;
+    int64_t offset;
+} S5M2MiconRtc;
+
 struct S5M2UsioUartState {
     SysBusDevice parent_obj;
     MemoryRegion iomem;
@@ -519,6 +524,7 @@ struct S5M2UsioUartState {
     unsigned rx_head, rx_tail;
     uint8_t micon_request[8];
     unsigned micon_request_len;
+    S5M2MiconRtc *rtc;
     uint16_t body_battery_adc;
     QemuInputHandlerState *micon_keys;
     uint16_t keys_down;
@@ -712,6 +718,58 @@ static const QemuInputHandler s5m2_micon_input = {
     .event = s5m2_micon_input_event,
 };
 
+/* The wire calendar is camera-local. Use Unix seconds for arithmetic and
+ * leave time-zone conversion to the firmware. The clock runs while QEMU is off.
+ */
+static int64_t s5m2_micon_host_seconds(void)
+{
+    return g_get_real_time() / G_USEC_PER_SEC;
+}
+
+static bool s5m2_micon_rtc_calendar(const S5M2MiconRtc *rtc, uint8_t calendar[6])
+{
+    g_autoptr(GDateTime) date = NULL;
+    int64_t seconds;
+    int year;
+
+    if (!rtc->valid ||
+        sadd64_overflow(s5m2_micon_host_seconds(), rtc->offset, &seconds)) {
+        return false;
+    }
+    date = g_date_time_new_from_unix_utc(seconds);
+    if (!date) {
+        return false;
+    }
+    year = g_date_time_get_year(date);
+    if (year < 2000 || year > 2099) {
+        return false;
+    }
+    calendar[0] = g_date_time_get_hour(date);
+    calendar[1] = g_date_time_get_minute(date);
+    calendar[2] = g_date_time_get_second(date);
+    calendar[3] = g_date_time_get_day_of_month(date);
+    calendar[4] = g_date_time_get_month(date);
+    calendar[5] = year - 2000;
+    return true;
+}
+
+static void s5m2_micon_rtc_set(S5M2MiconRtc *rtc, const uint8_t calendar[6])
+{
+    g_autoptr(GDateTime) date = NULL;
+    int year = 2000 + calendar[5];
+
+    if (year > 2099 || calendar[0] > 23 || calendar[1] > 59 ||
+        calendar[2] > 59 || !g_date_valid_dmy(calendar[3], calendar[4], year)) {
+        return;
+    }
+    date = g_date_time_new_utc(year, calendar[4], calendar[3],
+                               calendar[0], calendar[1], calendar[2]);
+    if (date) {
+        rtc->offset = g_date_time_to_unix(date) - s5m2_micon_host_seconds();
+        rtc->valid = true;
+    }
+}
+
 /* The V3.7 sub-controller uses fixed eight-byte UART requests. */
 static void s5m2_micon_reply(S5M2UsioUartState *s)
 {
@@ -739,7 +797,14 @@ static void s5m2_micon_reply(S5M2UsioUartState *s)
         break;
     case 0x0c:
     case 0x14:
+        size = 8;
+        break;
+    case 0x43:
+        s5m2_micon_rtc_set(s->rtc, s->micon_request + 1);
+        size = 4;
+        break;
     case 0x44:
+        s5m2_micon_rtc_calendar(s->rtc, response + 1);
         size = 8;
         break;
     case 0x15:
@@ -1431,7 +1496,27 @@ static void s5m2_create_fb(S5M2Fb *fb, bool map_test_fb, bool paint)
  * qemu_devices_reset() 覆盖，所以必须挂在 reset 回调里。 */
 typedef struct S5M2RtosCores {
     int n_cpus;
+    const S5M2MiconRtc *rtc;
 } S5M2RtosCores;
+
+static void s5m2_micon_rtc_handoff(const S5M2MiconRtc *rtc)
+{
+    const hwaddr base = S5M2_LOWRAM_BASE + 0x80000;
+    uint8_t calendar[6];
+    uint8_t status;
+
+    if (!s5m2_micon_rtc_calendar(rtc, calendar)) {
+        return;
+    }
+    /* The RTOS loads the bootloader's Micon snapshot before querying UART. */
+    cpu_physical_memory_write(base + 0x0c, calendar, sizeof(calendar));
+    cpu_physical_memory_read(base + 0x1f, &status, sizeof(status));
+    status |= BIT(1); /* RTC calendar initialized. */
+    cpu_physical_memory_write(base + 0x1f, &status, sizeof(status));
+    cpu_physical_memory_read(base + 0x50, &status, sizeof(status));
+    status |= BIT(0); /* Micon startup status available. */
+    cpu_physical_memory_write(base + 0x50, &status, sizeof(status));
+}
 
 static void s5m2_rtos_arm_core(int n)
 {
@@ -1510,6 +1595,7 @@ static void s5m2_rtos_timer(void *opaque)
     int n;
 
     info_report("s5m2: rtos_timer fired");
+    s5m2_micon_rtc_handoff(r->rtc);
     for (n = 1; n < r->n_cpus; n++) {
         s5m2_rtos_arm_core(n);
     }
@@ -1762,6 +1848,7 @@ typedef struct S5M2MachineState {
     qemu_irq nand_irq;
     S5M2Adc adc;
     S5M2UsioUartState *micon_uart;
+    S5M2MiconRtc micon_rtc;
     S5M2I2c i2c[3];
     S5M2I2cPeripheral i2c_peripherals[3];
     S5M2Csio csio;
@@ -2807,23 +2894,40 @@ static const MemoryRegionOps s5m2_nand_ops = {
     .valid = { .min_access_size = 4, .max_access_size = 4 },
 };
 
+static void s5m2_export_settings(const char *kind, const char *path,
+                                 const char *data, size_t size)
+{
+    g_autoptr(GError) error = NULL;
+
+    if (!g_file_set_contents_full(path, data, size,
+                                  G_FILE_SET_CONTENTS_CONSISTENT |
+                                  G_FILE_SET_CONTENTS_DURABLE, 0600, &error)) {
+        error_report("s5m2: cannot export %s: %s", kind, error->message);
+    }
+}
+
 static void s5m2_close_nand(Notifier *notifier, void *opaque)
 {
     S5M2MachineState *s = container_of(notifier, S5M2MachineState, nand_close);
     const char *settings_output = getenv("S5M2_EEPROM_OW_OUT");
+    const char *rtc_output = getenv("S5M2_RTC_OUT");
 
     if (settings_output) {
         /* The firmware keeps the 128 KiB overwrite EEPROM in this RAM
          * window. Closing QEMU can precede the camera's own save to NAND. */
         g_autofree uint8_t *settings = g_malloc(128 * KiB);
-        g_autoptr(GError) error = NULL;
 
         cpu_physical_memory_read(0x40f810000ULL, settings, 128 * KiB);
-        if (!g_file_set_contents_full(settings_output, (const char *)settings,
-                                      128 * KiB, G_FILE_SET_CONTENTS_CONSISTENT |
-                                      G_FILE_SET_CONTENTS_DURABLE, 0600, &error)) {
-            error_report("s5m2: cannot export EEPROM settings: %s", error->message);
+        s5m2_export_settings("EEPROM settings", settings_output,
+                             (const char *)settings, 128 * KiB);
+    }
+    if (rtc_output) {
+        char offset[32] = "";
+
+        if (s->micon_rtc.valid) {
+            g_snprintf(offset, sizeof(offset), "%" PRId64 "\n", s->micon_rtc.offset);
         }
+        s5m2_export_settings("Micon RTC", rtc_output, offset, strlen(offset));
     }
 
     if (s->nand_writeback &&
@@ -5030,6 +5134,7 @@ static void s5m2_create_uarts(S5M2MachineState *s)
         sysbus_realize_and_unref(sbd, &error_fatal);
         if (i == S5M2_MICON_UART) {
             s->micon_uart = S5M2_USIO_UART(dev);
+            s->micon_uart->rtc = &s->micon_rtc;
             /* V3.7 converts this wire reading to floor(raw * 271 / 1000). */
             s->micon_uart->body_battery_adc =
                 DIV_ROUND_UP(s->adc.battery_sample * 1000U, 271U);
@@ -5181,6 +5286,7 @@ static void s5m2_init(MachineState *machine)
     const char *rtos_lz4 = getenv("S5M2_RTOS_LZ4");
     const char *fw_trace = getenv("S5M2_FW_TRACE");
     const char *battery_adc = getenv("S5M2_BATTERY_ADC");
+    const char *rtc_offset = getenv("S5M2_RTC_OFFSET");
     unsigned int sample = 840;
 
     s->fb.lcd_plane = S5M2_RTOS_LCD_PLANE;
@@ -5191,6 +5297,13 @@ static void s5m2_init(MachineState *machine)
     }
     s->adc.battery_sample = sample;
     info_report("s5m2: body battery sample = %u (SoC ADC2 and Micon ADC3)", sample);
+    if (rtc_offset && getenv("S5M2_MICON")) {
+        if (qemu_strtoi64(rtc_offset, NULL, 10, &s->micon_rtc.offset)) {
+            error_report("s5m2: S5M2_RTC_OFFSET must be an integer in seconds");
+            exit(EXIT_FAILURE);
+        }
+        s->micon_rtc.valid = true;
+    }
 
     if (rtos_payload && rtos_lz4) {
         error_report("s5m2: select one RTOS payload source");
@@ -5688,6 +5801,7 @@ static void s5m2_init(MachineState *machine)
                      + (S5M2_RTOS_TRAMP - S5M2_RAM_BASE),
                    s5m2_rtos_tramp, sizeof(s5m2_rtos_tramp));
             r->n_cpus = machine->smp.cpus;
+            r->rtc = &s->micon_rtc;
             /* QEMU 的 reset handler 是逆序执行的，要最后生效就得最先注册。
              * 必须赶在 CPU 设备注册之前，否则会被 CPU 自己的 reset 覆盖。 */
             qemu_register_reset(s5m2_rtos_reset, r);

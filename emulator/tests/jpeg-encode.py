@@ -55,8 +55,8 @@ def check(q):
         for i in range(0, 64, 4):
             reg(0x100 + table * 64 + i, int.from_bytes(values[i:i + 4], 'big'))
     reg(0x2c, 0)
-    count = reg(0x20)
-    assert 512 < count < 2048 and reg(0x480) == 0x0c00c000
+    count = reg(0x20) - 8
+    assert 512 < count < 2048 and reg(0x480) == 0x0c00d000
     assert reg(0x470) == reg(0x474) == height
     data = read(stream, len(untouched))
     assert data[count:] == untouched[count:]
@@ -75,8 +75,10 @@ def check(q):
     assert headers[0xc0] == [bytes.fromhex('080010002003012100021101031101')]
     reg(0x2c, 0)
     reg(0x480, 1 << 15)
-    assert reg(0x480) == 1 << 14
+    assert reg(0x480) == (1 << 14) | (1 << 12)
     reg(0x480, 1 << 14)
+    assert reg(0x480) == 1 << 12
+    reg(0x480, 1 << 12)
     assert reg(0x480) == 0
 
     # The stock driver updates DMA settings using a read-modify-write before
@@ -89,7 +91,7 @@ def check(q):
     reg(0x404, 0x400d)
     assert reg(0x2c) == 0x10
     reg(0x2c, 0)
-    assert reg(0x20) == count and read(stream, count) == data[:count]
+    assert reg(0x20) == count + 8 and read(stream, count) == data[:count]
 
     # Decode the bytes through the separate native playback entry point.
     reg(4, 1 << 31)
@@ -121,7 +123,7 @@ def check(q):
     reg(0, 0x32)
     reg(0x434, source >> 4)
     reg(0x404, 0x400d)
-    assert reg(0x480) == 0x0c00c000 and reg(0x474) == height // 2
+    assert reg(0x480) == 0x0c00d000 and reg(0x474) == height // 2
     reg(4, 1 << 31)
     reg(0, 0x38)
     reg(4, 1)
@@ -165,7 +167,7 @@ def check(q):
     reg(0x430, (y + 0x10000) >> 4)
     reg(0x434, (c + 0x10000) >> 4)
     reg(0x404, 0x400d)
-    encoded = reg(0x20)
+    encoded = reg(0x20) - 8
     assert encoded > 8192 and read(stream + encoded - 2, 2) == b'\xff\xd9'
     write(stream, untouched)
     for destination in (stream, 0):
@@ -187,7 +189,7 @@ def check(q):
     width, height, stride = 32, 16, 48
     start(4, table_irq=False)
     reg(0x404, 0x400d)
-    assert reg(0x20) == count and read(stream, count) == data[:count]
+    assert reg(0x20) == count + 8 and read(stream, count) == data[:count]
     return count
 
 

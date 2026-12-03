@@ -32,13 +32,16 @@ enum {
 #define J_CORE_ERROR  BIT(10)
 #define J_CORE_END    BIT(31)
 #define J_DMA_DONE    (BIT(15) | BIT(14))
+#define J_DMA_STREAM_END BIT(12)
 #define J_DMA_ERROR   BIT(18)
 #define J_DMA_COMMAND (BIT(15) | BIT(14))
+#define J_DMA_STATUS_MASK (J_DMA_DONE | J_DMA_STREAM_END | J_DMA_ERROR)
+#define J_DMA_COUNT_ADJUSTMENT 8
 
 static void jpeg_irq_update(S5M2Jpeg *j)
 {
     uint32_t core = JREG(j, J_CORE_STATUS);
-    uint32_t dma = JREG(j, J_IRQ_STATUS) & (J_DMA_DONE | J_DMA_ERROR);
+    uint32_t dma = JREG(j, J_IRQ_STATUS) & J_DMA_STATUS_MASK;
     uint32_t summary = 0;
 
     if (core & J_CORE_HEADER) {
@@ -295,6 +298,11 @@ static void jpeg_encode(S5M2Jpeg *j)
         JREG(j, J_C_LINES) = DIV_ROUND_UP(JREG(j, J_HEIGHT), chroma_vsub);
         JREG(j, J_CORE_STATUS) |= J_CORE_END;
         JREG(j, J_IRQ_STATUS) |= J_DMA_DONE;
+        if (!(JREG(j, J_INPUT) & BIT(1))) {
+            /* The stock stream DMA ISR subtracts eight from this count. */
+            JREG(j, J_BYTE_COUNT) += J_DMA_COUNT_ADJUSTMENT;
+            JREG(j, J_IRQ_STATUS) |= J_DMA_STREAM_END;
+        }
     } else {
         JREG(j, J_IRQ_STATUS) |= J_DMA_ERROR;
     }
@@ -439,7 +447,7 @@ static void jpeg_write(void *opaque, hwaddr off, uint64_t value, unsigned size)
         return;
     }
     if (off == J_IRQ_STATUS) {
-        JREG(j, J_IRQ_STATUS) &= ~(value & (J_DMA_DONE | J_DMA_ERROR));
+        JREG(j, J_IRQ_STATUS) &= ~(value & J_DMA_STATUS_MASK);
         jpeg_irq_update(j);
         return;
     }

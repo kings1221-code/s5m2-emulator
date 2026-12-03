@@ -7221,7 +7221,8 @@ static void s5m2_stage_rtos_payload(S5M2MachineState *s, const char *path,
                                     bool raw_block)
 {
     MachineState *machine = MACHINE(s);
-    const uint8_t *payload;
+    uint8_t *payload;
+    bool use_guest_ram;
     g_autofree char *checksum = NULL;
     FILE *input;
     size_t size = S5M2_PAYLOAD_SIZE;
@@ -7275,17 +7276,28 @@ static void s5m2_stage_rtos_payload(S5M2MachineState *s, const char *path,
         error_report("s5m2: RAM is too small for the RTOS payload; use -m 512M");
         exit(1);
     }
-    memory_region_init_rom(&s->rtos_payload, NULL, "s5m2.rtos-payload",
-                           size, &error_fatal);
+    use_guest_ram = S5M2_PAYLOAD_SOURCE >= S5M2_RAM_BASE &&
+                    S5M2_RAM_BASE + machine->ram_size >=
+                    S5M2_PAYLOAD_SOURCE + size;
+    if (use_guest_ram) {
+        /* Stage directly into writable guest DDR so post-boot reuse of
+         * 0x4_2d0e_0000 (e.g. RTOS factory .upd SDHCI ADMA staging buffer)
+         * sees DMA writes instead of a read-only priority-1 ROM overlay. */
+        uint8_t *ram = memory_region_get_ram_ptr(machine->ram);
+        payload = ram + (S5M2_PAYLOAD_SOURCE - S5M2_RAM_BASE);
+    } else {
+        memory_region_init_rom(&s->rtos_payload, NULL, "s5m2.rtos-payload",
+                               size, &error_fatal);
+        payload = memory_region_get_ram_ptr(&s->rtos_payload);
+    }
     if (fseek(input, offset, SEEK_SET) != 0 ||
-        fread(memory_region_get_ram_ptr(&s->rtos_payload), 1, size, input) != size) {
+        fread(payload, 1, size, input) != size) {
         fclose(input);
         error_report("s5m2: could not read the RTOS LZ4 block in '%s'", path);
         exit(1);
     }
     fclose(input);
 
-    payload = memory_region_get_ram_ptr(&s->rtos_payload);
     checksum = g_compute_checksum_for_data(G_CHECKSUM_SHA256, payload, size);
     if (!raw_block && !g_str_equal(checksum, stock_hash)) {
         error_report("s5m2: '%s' does not contain a recognized stock compress_pr block",
@@ -7293,8 +7305,10 @@ static void s5m2_stage_rtos_payload(S5M2MachineState *s, const char *path,
         exit(1);
     }
 
-    memory_region_add_subregion_overlap(get_system_memory(), S5M2_PAYLOAD_SOURCE,
-                                        &s->rtos_payload, 1);
+    if (!use_guest_ram) {
+        memory_region_add_subregion_overlap(get_system_memory(), S5M2_PAYLOAD_SOURCE,
+                                            &s->rtos_payload, 1);
+    }
     s5m2_write_rtos_descriptor(s, descriptor_offset, unpacked_size, size);
     info_report("s5m2: staged RTOS LZ4 payload from %s", path);
     if (raw_block) {
@@ -8678,8 +8692,11 @@ static void s5m2_init(MachineState *machine)
         s->boot.loader_start = S5M2_KERNEL_LOAD;
         s->boot.board_id = -1;
         s->boot.psci_conduit = QEMU_PSCI_CONDUIT_SMC;
-        ARM_CPU(first_cpu)->smc_handler = s5m2_sd_dma_smc;
-        ARM_CPU(first_cpu)->smc_opaque = s;
+        CPUState *cs;
+        CPU_FOREACH(cs) {
+            ARM_CPU(cs)->smc_handler = s5m2_sd_dma_smc;
+            ARM_CPU(cs)->smc_opaque = s;
+        }
         arm_load_kernel(ARM_CPU(first_cpu), machine, &s->boot);
     }
 }

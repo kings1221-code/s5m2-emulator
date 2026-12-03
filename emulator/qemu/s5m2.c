@@ -4788,10 +4788,9 @@ enum {
 };
 
 #define RSZ_REG(regs, off) ((regs)[(off) / 4])
-#define RSZ_INPUT_DONE BIT(8)
+#define RSZ_INPUT_DONE BIT(4)
 #define RSZ_OUTPUT_DONE BIT(0)
-#define RSZ_PACKED10_OUTPUT_DONE BIT(8)
-#define RSZ_BLEND_DONE BIT(4)
+#define RSZ_BLEND_DONE BIT(0)
 
 typedef struct S5M2RszPlane {
     uint8_t *data;
@@ -4962,8 +4961,7 @@ static void s5m2_rsz_start(S5M2RszBank *bank, unsigned input, uint32_t trigger)
     }
     out = s5m2_rsz_channel(&s->rsz[1], output);
     RSZ_REG(in, S5M2_RSZ_INT_FLAG) |= RSZ_INPUT_DONE;
-    RSZ_REG(out, S5M2_RSZ_INT_FLAG) |= packed ? RSZ_PACKED10_OUTPUT_DONE :
-                                              RSZ_OUTPUT_DONE;
+    RSZ_REG(out, S5M2_RSZ_INT_FLAG) |= RSZ_OUTPUT_DONE;
     RSZ_REG(in, S5M2_RSZ_TRIGGER) = (trigger & ~3u) | 2;
     RSZ_REG(out, S5M2_RSZ_TRIGGER) = (RSZ_REG(out, S5M2_RSZ_TRIGGER) & ~3u) | 2;
     /* V3.7 arms the blend channel before requesting the still tile. */

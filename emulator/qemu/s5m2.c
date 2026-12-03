@@ -7258,8 +7258,9 @@ static void s5m2_stage_rtos_payload(S5M2MachineState *s, const char *path,
          * Older exports include an extra 0x200 bytes ahead of the block. */
         offset = S5M2_PAYLOAD_LEGACY_OFFSET;
         if (fread(header, 1, sizeof(header), input) == sizeof(header)) {
-            if (ldl_le_p(header) == 0x22694f0 &&
-                ldl_le_p(header + 4) == 0xe12385) {
+            /* 第一字是解压后大小，三版互不相同；第二字是压缩后大小，随内容
+             * 变化，不能当作版本判据（改过的块会因此落回 legacy 偏移）。 */
+            if (ldl_le_p(header) == 0x22694f0) {
                 /* V3.6 reads the boot descriptor at 0x400080040 and
                  * publishes its AVIO layer 6 at a different DDR address. */
                 descriptor_offset = 0x80040;
@@ -7303,7 +7304,10 @@ static void s5m2_stage_rtos_payload(S5M2MachineState *s, const char *path,
     fclose(input);
 
     checksum = g_compute_checksum_for_data(G_CHECKSUM_SHA256, payload, size);
-    if (!raw_block && !g_str_equal(checksum, stock_hash)) {
+    /* 研究用途：允许把改过的块按原来的容器（V3.6 0x22694f0 / V3.7 0x225c580）
+     * 装回去，仍走原来的 descriptor 与 LCD 平面判定。默认关闭。 */
+    if (!raw_block && !g_str_equal(checksum, stock_hash) &&
+        !getenv("S5M2_ALLOW_CUSTOM_BLOCK")) {
         error_report("s5m2: '%s' does not contain a recognized stock compress_pr block",
                      path);
         exit(1);

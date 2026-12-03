@@ -2265,6 +2265,12 @@ static void s5m2_create_clock_update(S5M2ClockUpdate *clock, Object *owner,
 #include "s5m2-shutter.h"
 #include "s5m2-statistics.h"
 
+typedef struct S5M2SdDmaWindow {
+    MemoryRegion mmio;
+    MemoryRegion ddr;
+    uint64_t bank_register;
+} S5M2SdDmaWindow;
+
 typedef struct S5M2MachineState {
     MachineState parent_obj;
     struct arm_boot_info boot;
@@ -2275,7 +2281,7 @@ typedef struct S5M2MachineState {
     MemoryRegion gic_redist[4];
     SDBus *sd_bus[2];
     MemoryRegion sd_dma[2];
-    MemoryRegion sd_dma_ddr[2];
+    S5M2SdDmaWindow sd_dma_window[2];
     MemoryRegion sd_dma_sram[2];
     MemoryRegion sd_mode_mmio[2];
     uint32_t sd_mode[2];
@@ -2436,6 +2442,39 @@ static const MemoryRegionOps s5m2_sd_mode_ops = {
 #define S5M2_SMC_REG_UPDATE    0x8200c001
 #define S5M2_SD_DMA_REG_MASK   0xfffffffc0ULL
 
+static const hwaddr s5m2_sd_dma_bank_reg[] = { 0x140fc0d0, 0x140fc0f0 };
+
+static void s5m2_sd_dma_select(S5M2SdDmaWindow *window, uint64_t value)
+{
+    window->bank_register = value;
+    memory_region_set_alias_offset(&window->ddr, S5M2_LOWRAM_BASE +
+                                               (value & S5M2_SD_DMA_WINDOW_SIZE));
+}
+
+static uint64_t s5m2_sd_dma_read(void *opaque, hwaddr off, unsigned size)
+{
+    S5M2SdDmaWindow *window = opaque;
+
+    return window->bank_register >> (off * 8);
+}
+
+static void s5m2_sd_dma_write(void *opaque, hwaddr off, uint64_t value,
+                             unsigned size)
+{
+    S5M2SdDmaWindow *window = opaque;
+
+    s5m2_sd_dma_select(window, deposit64(window->bank_register, off * 8,
+                                         size * 8, value));
+}
+
+static const MemoryRegionOps s5m2_sd_dma_ops = {
+    .read = s5m2_sd_dma_read,
+    .write = s5m2_sd_dma_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 8 },
+    .impl = { .min_access_size = 4, .max_access_size = 8 },
+};
+
 static bool s5m2_sd_dma_smc(ARMCPU *cpu, void *opaque)
 {
     S5M2MachineState *s = opaque;
@@ -2450,14 +2489,11 @@ static bool s5m2_sd_dma_smc(ARMCPU *cpu, void *opaque)
     /* The firmware's SD driver encodes the low 31 bits in each ADMA
      * descriptor and selects the UHS-I controller's DDR bank through the
      * secure monitor. The two slots have distinct bank registers. */
-    switch (env->xregs[1]) {
-    case 0x140fc0d0:
+    if (env->xregs[1] == s5m2_sd_dma_bank_reg[0]) {
         slot = 0;
-        break;
-    case 0x140fc0f0:
+    } else if (env->xregs[1] == s5m2_sd_dma_bank_reg[1]) {
         slot = 1;
-        break;
-    default:
+    } else {
         return false;
     }
 
@@ -2469,15 +2505,14 @@ static bool s5m2_sd_dma_smc(ARMCPU *cpu, void *opaque)
         return true;
     }
 
-    memory_region_set_alias_offset(&s->sd_dma_ddr[slot],
-                                   S5M2_LOWRAM_BASE + bank);
+    s5m2_sd_dma_select(&s->sd_dma_window[slot], bank);
     env->xregs[0] = 0;
     return true;
 }
 
 static void s5m2_sd_dma_reset(void *opaque)
 {
-    memory_region_set_alias_offset(opaque, S5M2_LOWRAM_BASE);
+    s5m2_sd_dma_select(opaque, 0);
 }
 
 static void s5m2_create_sd_slots(S5M2MachineState *s, MemoryRegion *sysmem)
@@ -2489,6 +2524,7 @@ static void s5m2_create_sd_slots(S5M2MachineState *s, MemoryRegion *sysmem)
         DriveInfo *drive = drive_get_by_index(IF_SD, i);
         DeviceState *host, *card;
         SysBusDevice *sysbus;
+        S5M2SdDmaWindow *window = &s->sd_dma_window[i];
 
         if (!drive) {
             continue;
@@ -2503,12 +2539,16 @@ static void s5m2_create_sd_slots(S5M2MachineState *s, MemoryRegion *sysmem)
                                  S5M2_NAND_BUFFER_BASE, S5M2_NAND_BUFFER_SIZE);
         memory_region_add_subregion(&s->sd_dma[i], S5M2_NAND_BUFFER_BASE,
                                     &s->sd_dma_sram[i]);
-        memory_region_init_alias(&s->sd_dma_ddr[i], OBJECT(s),
+        memory_region_init_alias(&window->ddr, OBJECT(s),
                                  i ? "sd2-ddr" : "sd1-ddr", sysmem,
                                  S5M2_LOWRAM_BASE, S5M2_SD_DMA_WINDOW_SIZE);
         memory_region_add_subregion(&s->sd_dma[i], S5M2_SD_DMA_WINDOW_BUS,
-                                    &s->sd_dma_ddr[i]);
-        qemu_register_reset(s5m2_sd_dma_reset, &s->sd_dma_ddr[i]);
+                                    &window->ddr);
+        /* Original Loader1 uses a 64-bit read/modify/write at these registers. */
+        memory_region_init_io(&window->mmio, OBJECT(s), &s5m2_sd_dma_ops,
+                              window, "s5m2.sd-dma-bank", 8);
+        memory_region_add_subregion(sysmem, s5m2_sd_dma_bank_reg[i], &window->mmio);
+        qemu_register_reset(s5m2_sd_dma_reset, window);
         object_property_set_link(OBJECT(host), "dma", OBJECT(&s->sd_dma[i]),
                                  &error_abort);
         qdev_prop_set_uint8(host, "sd-spec-version", 3);

@@ -298,6 +298,32 @@ def check_still_rsz(q):
     assert q(f'readl {blend + 0x18:#x}') == 0
     assert q(f'readl {pending:#x}') & irq == 0
 
+    # The smaller still-image output reads back the linear full-size image.
+    for address, delta in ((a, 0), (b, 3)):
+        for row, samples in enumerate(source_rows):
+            pixels = bytes((v >> 2) + delta for v in samples).ljust(pitch, b'\x5a')
+            q(f'write {address + row * pitch:#x} {pitch} 0x{pixels.hex()}')
+    q(f'writel {source + 0x0c:#x} 0x41200010')
+    q(f'writel {core:#x} 0x12')
+    q(f'writel {core + 0x08:#x} 0')
+    q(f'writel {core + 0x0c:#x} 0')
+    q(f'writel {core + 0x20:#x} 1')
+    q(f'writel {blend + 8:#x} 1')
+    q(f'writel {source + 4:#x} 0x801')
+    assert q(f'readl {source + 4:#x}') == 0x802
+    assert q(f'readl {source + 0x1c:#x}') == 0x10
+    assert q(f'readl {blend + 4:#x}') == 2
+    for address, delta in ((y, 0), (c, 3)):
+        for row, samples in enumerate(source_rows[::2]):
+            indices = (0, 2, 4, 6) if address == y else (0, 1, 4, 5)
+            expected = bytes((samples[i] >> 2) + delta for i in indices).ljust(pitch, b'\xa5')
+            got = q(f'read {address + row * pitch:#x} {pitch}').to_bytes(pitch, 'big')
+            assert got == expected
+    q(f'writel {source + 0x1c:#x} 0x10')
+    q(f'writel {output + 0x1c:#x} 1')
+    q(f'writel {blend + 0x18:#x} 1')
+    assert q(f'readl {pending:#x}') & irq == 0
+
 
 def check_sensor_receiver(q, qmp):
     control = 0x16000408

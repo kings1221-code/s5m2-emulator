@@ -4858,7 +4858,8 @@ static bool s5m2_rsz_convert(S5M2MachineState *s, unsigned input, unsigned outpu
     const unsigned target_format = extract32(RSZ_REG(out, RSZ_CONTROL), 4, 3);
     const unsigned dma_width = RSZ_REG(in, RSZ_PIC_WIDTH);
     const unsigned dma_height = RSZ_REG(in, RSZ_PIC_HEIGHT);
-    const unsigned route = RSZ_REG(core, RSZ_CORE_INPUT) & 7;
+    const unsigned route = RSZ_REG(core, RSZ_CORE_INPUT) & 0x17;
+    const bool still_tile = input == 2 && route == (packed ? 0 : 0x10 | input);
     unsigned reduce = RSZ_REG(core, RSZ_REDUCTION);
     unsigned in_vsub = source_format == 0 ? 2 : 1;
     unsigned out_vsub = target_format == 0 ? 2 : 1;
@@ -4881,18 +4882,22 @@ static bool s5m2_rsz_convert(S5M2MachineState *s, unsigned input, unsigned outpu
     }
     step_x <<= reduce;
     step_y <<= reduce;
-    if (packed) {
+    if (still_tile) {
         /* The still memory port selects its core in the input trigger.
          * The DMA image is wider than the tile programmed in that core. */
-        if (route != 0 || dma_width < iw || dma_width > 0x3fff ||
+        if (dma_width < iw || dma_width > 0x3fff ||
             dma_height < ih || dma_height > 0x3fff || (dma_width & 1) ||
             extract32(RSZ_REG(out, RSZ_CONTROL), 8, 3) != 0) {
             return false;
         }
         src_width = MIN(dma_width, 1 + ((uint64_t)(ow - 1) * step_x + shift_x) / 0x4000);
         src_height = MIN(dma_height, 1 + ((uint64_t)(oh - 1) * step_y + shift_y) / 0x4000);
-        src_row_bytes = DIV_ROUND_UP(ROUND_UP(src_width, 2), 3) * 4;
-    } else if (route != input + 1 || dma_width != iw || dma_height != ih) {
+        src_row_bytes = ROUND_UP(src_width, 2);
+        if (packed) {
+            src_row_bytes = DIV_ROUND_UP(src_row_bytes, 3) * 4;
+        }
+    } else if (packed || (route & 7) != input + 1 ||
+               dma_width != iw || dma_height != ih) {
         return false;
     }
     if (!s5m2_rsz_plane(ram, in, false, src_row_bytes, src_height, &sy) ||
@@ -4965,7 +4970,7 @@ static void s5m2_rsz_start(S5M2RszBank *bank, unsigned input, uint32_t trigger)
     RSZ_REG(in, S5M2_RSZ_TRIGGER) = (trigger & ~3u) | 2;
     RSZ_REG(out, S5M2_RSZ_TRIGGER) = (RSZ_REG(out, S5M2_RSZ_TRIGGER) & ~3u) | 2;
     /* V3.7 arms the blend channel before requesting the still tile. */
-    if (packed && output == 3 && RSZ_REG(blend, RSZ_BLEND_TRIGGER) == 1 &&
+    if (input == 2 && output == 3 && RSZ_REG(blend, RSZ_BLEND_TRIGGER) == 1 &&
         RSZ_REG(blend, RSZ_BLEND_CTRL) == 2 && RSZ_REG(blend, RSZ_BLEND_SOURCE) == 0) {
         RSZ_REG(blend, RSZ_BLEND_TRIGGER) = 2;
         RSZ_REG(blend, RSZ_BLEND_INT_FLAG) |= RSZ_BLEND_DONE;

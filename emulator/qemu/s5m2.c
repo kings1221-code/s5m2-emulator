@@ -7778,6 +7778,34 @@ static void s5m2_init(MachineState *machine)
                     (hwaddr)S5M2_VIDRAM_BASE, (hwaddr)S5M2_VIDRAM_SIZE);
     }
 
+    if (getenv("S5M2_BOOTROM")) {
+        const char *bootrom_path = getenv("S5M2_BOOTROM");
+        static MemoryRegion bootrom, bootrom_alias;
+        FILE *bf = fopen(bootrom_path, "rb");
+        size_t nread;
+
+        if (!bf) {
+            error_report("s5m2: cannot open S5M2_BOOTROM '%s': %s",
+                         bootrom_path, strerror(errno));
+            exit(EXIT_FAILURE);
+        }
+        memory_region_init_rom(&bootrom, NULL, "s5m2.bootrom",
+                               256 * KiB, &error_fatal);
+        nread = fread(memory_region_get_ram_ptr(&bootrom), 1, 256 * KiB, bf);
+        fclose(bf);
+        if (nread == 0) {
+            error_report("s5m2: S5M2_BOOTROM '%s' is empty", bootrom_path);
+            exit(EXIT_FAILURE);
+        }
+        memory_region_add_subregion_overlap(sysmem, 0x00000000ULL, &bootrom, 2);
+        memory_region_init_alias(&bootrom_alias, NULL, "s5m2.bootrom-alias",
+                                 &bootrom, 0, 256 * KiB);
+        memory_region_add_subregion_overlap(sysmem, 0x08000000ULL,
+                                            &bootrom_alias, 2);
+        info_report("s5m2: mapped Mask Boot ROM (%zu bytes) at 0x0 and 0x08000000",
+                    nread);
+    }
+
     if (rtos_board && (has_payload || getenv("S5M2_RTOS_HIRAM"))) {
         memory_region_init_ram(&s5m2_hiram, NULL, "s5m2.hiram",
                                S5M2_RTOS_HIRAM_SIZE, &error_fatal);

@@ -55,7 +55,9 @@ python3 emulator/tests/stock-capture.py
 | 在 CPU3 启动 U-Boot 和 Linux | 独立断点记录到 CPU2 上的 RTOS 通过 PSCI 请求启动 CPU3，原厂 Loader1 释放 CPU3，CPU3 进入 U-Boot 的地址为 `0x400180000`。菜单运行的 `uart.log` 记录了原厂 U-Boot 版本和 `Starting kernel ...`，`cpu3.txt` 记录了 Linux 内核 PC。独立运行的 Linux 日志还记录了挂载 squashfs 以及执行 `/sbin/init`。 |
 | 打开原厂菜单 | 用按键进入 `Image Quality 1`，在 `stock-menu.ppm` 保存经菜单特征像素核对的 960 × 640 LCD 画面，在 `result.txt` 记录验证结果。 |
 
-五种 UART5 副控制器应答的数据来自真机运行态 SRAM 缓存。`--micon-status` 单独指定命令 `0x4e` 的三个字节。示例的全零是实验输入，这三个字节缺少真机记录。去掉该选项可观察原厂等待超时后的处理。获取有地址标注的真机 `0x400080050` 三字节记录或对应的 UART5 帧，可进一步核对。命令 `0x5a` 是启动通知，Loader1 检查四字节传输是否成功。次核的复位地址按 Loader1 写入的 SRAM 向量建模，硅片上的地址重映射尚未核实。
+五种 UART5 副控制器应答的数据来自真机运行态 SRAM 缓存。`--micon-status` 单独指定命令 `0x4e` 的三个字节。示例的全零是实验输入；通过 USB 服务模式（`04DA:2370`）`0x75` 只读命令在零售 S5M2 V3.7 真机上实测导出的 `0x400080000..0x400080060` 显示，`0x400080050` 处三字节为 **`01 00 00`**（可传入 `--micon-status 010000` 核对），且另台真机 `0x08400000` 前 4 KiB 与随库 `artifacts/ram/s5m2_sram_08400000.bin` 有 4,089 / 4,096 字节逐字节一致（仅 7 字节实时状态不同）。去掉 `--micon-status` 可观察原厂等待超时后的处理。命令 `0x5a` 是启动通知，Loader1 检查四字节传输是否成功。次核的复位地址按 Loader1 写入的 SRAM 向量建模，硅片上的地址重映射尚未核实。
+
+若本地持有合法导出的 S5M2 Mask Boot ROM 镜像（有效长度 `0x1566D` / 256 KiB，链接基址 `0x00000000`、镜像于 `0x08000000`），可通过环境变量 `S5M2_BOOTROM=/path/to/bootrom.bin` 将其以只读方式同时映射到 `0x00000000` 与 `0x08000000`，用于观察 Boot ROM 与 Loader1 之间的交接或验证 Boot ROM Mode 2/3（SD 卡槽 1/2 `SD.DAT`）及 Mode 4（USB）路径。未设置该环境变量时行为与原先完全一致。
 
 DDR PHY 用理想通道和近似时延响应训练流程。真实 PHY 微码执行和电气校准仍待验证。测试覆盖损坏微码、独立通道应答及确认时序。真机保留模式下的 1215 项校准记录可以用测试的 `--capture` 独立核对。
 

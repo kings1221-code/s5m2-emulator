@@ -181,7 +181,8 @@ def exercise(camera, boot_timeout, check_tdnr):
     osd_page('Clock prompt', 0xe, 0x5a)
     osd_page('Clock editor', 0, 2)
     camera.screen('00b-clock-editor', lambda frame:
-                  pixel(frame, 38, 31) == b'\xff\x8c\x46' and pixel(frame, 85, 165) == CYAN)
+                  pixel(frame, 110, 137) == pixel(frame, 800, 137) == b'\x32' * 3 and
+                  pixel(frame, 85, 165) == CYAN)
     camera.wait('Clock editor MENU/SET released', lambda: camera.words(0x416D240F0, 1),
                 lambda words: not (words[0] & 0x2000))
     clock = camera.osd()[5]

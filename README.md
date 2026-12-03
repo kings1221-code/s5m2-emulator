@@ -4,7 +4,36 @@
 
 ![固件绘制的曝光模式菜单](docs/img/s5m2-exposure-menu.png)
 
-## 从仓库根目录启动
+## 一键启动到简体中文菜单
+
+安装下节所列的 macOS 依赖后，可以在 Finder 双击脚本，或从本仓库根目录运行。
+
+```sh
+./launch-camera.command
+./launch-firmware.command "/path/to/S5m2_V36.bin"
+```
+
+- `launch-camera.command` 使用随库提供的原厂 V3.7。
+- `launch-firmware.command` 使用指定的 DC-S5M2 V3.6 / V3.7 更新包，或包含完整启动组件的原始 NAND 镜像。双击时会打开文件选择器。
+
+每次启动都会挂载对应固件的 NAND，并为卡槽 1 创建一张独立的 4 GiB 稀疏 FAT32 空卡。脚本在第一次启动时选择简体中文，之后沿用保存的语言。请在终端提示「已进入主菜单」或机背输入面板打开后开始操作。
+
+本次的 SD 卡、串口日志和启动截图保存在终端打印的 `work/launch/run-*` 目录。关闭相机窗口或在终端按 Ctrl+C 可结束本次运行。
+
+### 保存和载入相机设置
+
+正常退出时，启动器将固件的 128 KiB EEPROM 设置区保存为独立的 `.eep` 文件。默认固件使用 `work/settings/stock-v37.eep`，指定固件按文件内容分别保存。下次启动时，启动器核对固件指纹和设置校验值，把设置回填到本次虚拟 NAND 副本的 EEPROM A/B 两区。固件会在开机时读取这两个区。
+
+可以用 `--settings` 为同一固件建立另一份设置。例如在本仓库根目录运行：
+
+```sh
+./launch-camera.command --settings work/settings/studio.eep
+./launch-firmware.command "/path/to/S5m2_V36.bin" --settings work/settings/v36-lab.eep
+```
+
+语言已验证可通过 NAND 副本跨冷启动恢复。当前虚拟硬件在冷启动时仍会出现时区和时钟提示，脚本会继续自动处理。
+
+## 手动启动
 
 以下步骤用于 macOS。需要 Xcode Command Line Tools（首次可用 `xcode-select --install` 安装）、Homebrew 和 Python 3.9 或更新版本。使用 Python 3.9 或 3.10 时，需要在构建用的 Python 环境中安装 `tomli`，可用 `python3 -m pip install tomli`。仓库内提供 QEMU 9.2.4 源码、所需的上游子项目与 V3.7 运行输入。安装宿主依赖后可以离线构建和启动。
 
@@ -31,6 +60,16 @@ brew install ninja pkg-config glib pixman dtc jpeg-turbo lz4
 | Tab / Backspace | 快捷菜单 / 拍摄与回放切换 |
 | P、A、S、M、V | 照片程序、光圈优先、快门优先、手动、创意视频模式 |
 | 1、2 | 单拍、连拍驱动选择 |
+
+### 同时打开 macOS 机背输入面板
+
+构建 QEMU 后，从本仓库根目录运行以下命令。首次启动会构建面板，随后打开相机窗口和机背面板。面板会自动连接本次启动的相机。
+
+```sh
+./emulator/run.sh --camera-ui --rear-controls
+```
+
+相机画面出现后，可在面板点击 MENU/SET、方向键、快门、回放或 DISP.。如果要连接一台已经在运行的模拟器，可在面板中输入该实例的 QMP 套接字路径并点击「连接」。联合启动命令会在终端打印 `Rear controls QMP` 路径。
 
 ### 回放一张照片
 

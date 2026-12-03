@@ -298,7 +298,7 @@ static const uint32_t s5m2_rtos_tramp[] = {
 #define S5M2_UART_IRQ_TX     314              /* e700000 tx = 0x13a       */
 #define S5M2_RTOS_UART       4
 #define S5M2_MICON_UART      5
-#define S5M2_MICON_KEY_COUNT 10
+#define S5M2_MICON_KEY_COUNT 11
 #define S5M2_NUM_SPI         384
 #define S5M2_GIC_INTERNAL    32
 #define S5M2_NUM_IRQ         (S5M2_GIC_INTERNAL + S5M2_NUM_SPI)
@@ -384,6 +384,7 @@ static const uint32_t s5m2_rtos_tramp[] = {
 #define S5M2_GPU_VG_INTID     0x97
 #define S5M2_GPU_REGISTER_SIZE 0x4000
 #define S5M2_VG_CONTROL       (0x2800 / 4)
+#define S5M2_VG_NON_ZERO      BIT(4)
 #define S5M2_VG_SOLID_COLOR   (0x2808 / 4)
 #define S5M2_VG_TARGET_FORMAT (0x2840 / 4)
 #define S5M2_VG_TARGET        (0x2844 / 4)
@@ -597,7 +598,7 @@ static void s5m2_uart_receive(void *opaque, const uint8_t *buf, int size)
 static const QKeyCode s5m2_camera_keys[S5M2_MICON_KEY_COUNT] = {
     Q_KEY_CODE_LEFT, Q_KEY_CODE_RIGHT, Q_KEY_CODE_UP, Q_KEY_CODE_DOWN,
     Q_KEY_CODE_RET, Q_KEY_CODE_TAB, Q_KEY_CODE_SPC, Q_KEY_CODE_ESC, Q_KEY_CODE_F,
-    Q_KEY_CODE_BACKSPACE,
+    Q_KEY_CODE_BACKSPACE, Q_KEY_CODE_D,
 };
 static const uint16_t s5m2_camera_dpad_adc[] = { 0, 0x610, 0x2e2, 0x96a };
 #define S5M2_MICON_DPAD_MASK 0x0f
@@ -607,6 +608,7 @@ static const uint16_t s5m2_camera_dpad_adc[] = { 0, 0x610, 0x2e2, 0x96a };
 #define S5M2_MICON_RETURN   BIT(7)
 #define S5M2_KEY_FULL       BIT(8)
 #define S5M2_KEY_PLAYBACK   BIT(9)
+#define S5M2_MICON_DISP     BIT(10)
 
 /* Pointer clicks operate the focused menu item. Each notch or click produces
  * one camera switch pulse, including horizontal scrolling on a trackpad. */
@@ -769,6 +771,8 @@ static void s5m2_micon_reply(S5M2UsioUartState *s)
             }
             if (keys & S5M2_MICON_RETURN) {
                 stw_be_p(response + 1 + 2 * 11, 0xfff);
+            } else if (keys & S5M2_MICON_DISP) {
+                stw_be_p(response + 1 + 2 * 11, 0);
             }
             if (keys & S5M2_MICON_DPAD_MASK) {
                 unsigned direction = ctz32(keys & S5M2_MICON_DPAD_MASK);
@@ -778,7 +782,7 @@ static void s5m2_micon_reply(S5M2UsioUartState *s)
             /* The shutter and playback GPIOs share this key scan cycle. */
             s5m2_micon_report_keys(s, S5M2_MICON_DPAD_MASK | S5M2_MICON_QUICK |
                                      S5M2_MICON_RETURN | S5M2_KEY_HALF |
-                                     S5M2_KEY_FULL | S5M2_KEY_PLAYBACK);
+                                     S5M2_KEY_FULL | S5M2_KEY_PLAYBACK | S5M2_MICON_DISP);
             size = sizeof(response);
         } else {
             size = 4;
@@ -2806,6 +2810,21 @@ static const MemoryRegionOps s5m2_nand_ops = {
 static void s5m2_close_nand(Notifier *notifier, void *opaque)
 {
     S5M2MachineState *s = container_of(notifier, S5M2MachineState, nand_close);
+    const char *settings_output = getenv("S5M2_EEPROM_OW_OUT");
+
+    if (settings_output) {
+        /* The firmware keeps the 128 KiB overwrite EEPROM in this RAM
+         * window. Closing QEMU can precede the camera's own save to NAND. */
+        g_autofree uint8_t *settings = g_malloc(128 * KiB);
+        g_autoptr(GError) error = NULL;
+
+        cpu_physical_memory_read(0x40f810000ULL, settings, 128 * KiB);
+        if (!g_file_set_contents_full(settings_output, (const char *)settings,
+                                      128 * KiB, G_FILE_SET_CONTENTS_CONSISTENT |
+                                      G_FILE_SET_CONTENTS_DURABLE, 0600, &error)) {
+            error_report("s5m2: cannot export EEPROM settings: %s", error->message);
+        }
+    }
 
     if (s->nand_writeback &&
         qemu_msync(s->nand_raw, S5M2_NAND_RAW_SIZE, s->nand_fd) < 0) {
@@ -3032,6 +3051,11 @@ typedef struct S5M2VgEdge {
     S5M2VgPoint a, b;
 } S5M2VgEdge;
 
+typedef struct S5M2VgCrossing {
+    float x;
+    int direction;
+} S5M2VgCrossing;
+
 typedef struct S5M2VgPath {
     GArray *edges;
     S5M2VgPoint first, current;
@@ -3151,9 +3175,105 @@ static S5M2VgPathResult s5m2_vg_edges(S5M2VgPath *path, const uint8_t *data,
 
 static int s5m2_vg_compare_crossings(const void *a, const void *b)
 {
-    float x = *(const float *)a, y = *(const float *)b;
+    float x = ((const S5M2VgCrossing *)a)->x;
+    float y = ((const S5M2VgCrossing *)b)->x;
 
     return (x > y) - (x < y);
+}
+
+/* Return the scanline's span boundaries in pairs, from left to right. */
+static unsigned s5m2_vg_scanline(const GArray *edges, float py, float origin,
+                                bool non_zero, S5M2VgCrossing *crossings)
+{
+    unsigned count = 0, spans = 0;
+    int winding = 0;
+    float start = 0;
+
+    for (unsigned i = 0; i < edges->len; i++) {
+        S5M2VgEdge e = g_array_index(edges, S5M2VgEdge, i);
+
+        if ((e.a.y > py) != (e.b.y > py)) {
+            crossings[count++] = (S5M2VgCrossing) {
+                .x = origin + e.a.x + (e.b.x - e.a.x) * (py - e.a.y) /
+                     (e.b.y - e.a.y),
+                .direction = e.a.y < e.b.y ? 1 : -1,
+            };
+        }
+    }
+    qsort(crossings, count, sizeof(*crossings), s5m2_vg_compare_crossings);
+    if (!non_zero) {
+        return count & ~1U;
+    }
+
+    /* Same-direction overlaps stay filled. Opposite winding can open a hole. */
+    for (unsigned i = 0; i < count; i++) {
+        float x = crossings[i].x;
+
+        if (!winding) {
+            start = x;
+        }
+        winding += crossings[i].direction;
+        if (!winding && x > start) {
+            crossings[spans++].x = start;
+            crossings[spans++].x = x;
+        }
+    }
+    return spans;
+}
+
+static void s5m2_vg_store_pixel(uint8_t *dest, uint32_t pixel,
+                                bool alpha_first, bool blend)
+{
+    if (blend) {
+        uint32_t background = ldl_le_p(dest);
+
+        pixel = s5m2_argb_over(pixel, alpha_first ? bswap32(background) : background);
+    }
+    stl_le_p(dest, alpha_first ? bswap32(pixel) : pixel);
+}
+
+static void s5m2_vg_fill_coverage(const GArray *edges, const float matrix[6],
+                                 S5M2VgCrossing *crossings,
+                                 uint8_t *target, unsigned stride, unsigned width,
+                                 unsigned first, unsigned last, uint32_t color,
+                                 bool alpha_first)
+{
+    const unsigned samples = 8;
+    unsigned alpha = color >> 24;
+    g_autofree float *coverage = g_new(float, width);
+
+    /* Sample each row at subpixel heights and integrate the horizontal spans. */
+    for (unsigned y = first; y < last; y++) {
+        unsigned leftmost = width, rightmost = 0;
+
+        memset(coverage, 0, width * sizeof(*coverage));
+        for (unsigned sample = 0; sample < samples; sample++) {
+            float py = y + (sample + 0.5f) / samples - matrix[5];
+            unsigned count = s5m2_vg_scanline(edges, py, matrix[2], true, crossings);
+
+            for (unsigned i = 0; i < count; i += 2) {
+                float left = CLAMP(crossings[i].x, 0, width);
+                float right = CLAMP(crossings[i + 1].x, 0, width);
+                unsigned start = floorf(left), end = ceilf(right);
+
+                leftmost = MIN(leftmost, start);
+                rightmost = MAX(rightmost, end);
+                for (unsigned x = start; x < end; x++) {
+                    coverage[x] += MIN(right, x + 1.0f) - MAX(left, x);
+                }
+            }
+        }
+        for (unsigned x = leftmost; x < rightmost; x++) {
+            unsigned opacity = lroundf(MIN(coverage[x], samples) * alpha / samples);
+
+            if (opacity) {
+                uint32_t pixel = s5m2_argb_premultiply(deposit32(color, 24, 8, opacity));
+
+                s5m2_vg_store_pixel(target + y * stride + x * 4, pixel,
+                                    alpha_first, opacity != 255);
+            }
+        }
+    }
 }
 
 static bool s5m2_vg_copy_lcd(S5M2MachineState *s, uint8_t *target,
@@ -3201,12 +3321,14 @@ static bool s5m2_vg_draw_path(S5M2MachineState *s, S5M2VgPath *path,
     uint32_t control = regs[S5M2_VG_CONTROL];
     bool texture = (control == 0x1103 || control == 0x1113) &&
                    regs[S5M2_VG_IMAGE1_FORMAT] == 0x2b;
+    bool non_zero = control & S5M2_VG_NON_ZERO;
     bool target_alpha_first = regs[S5M2_VG_TARGET_FORMAT] == 0x10023;
     GArray *edges = path->edges;
     S5M2VgPathResult result;
-    g_autofree float *crossings = NULL;
+    g_autofree S5M2VgCrossing *crossings = NULL;
     float matrix[6];
     float top = INFINITY, bottom = -INFINITY;
+    unsigned first, last;
     uint8_t *target;
     const uint8_t *image = NULL;
     unsigned image_w = 0, image_h = 0, image_stride = 0;
@@ -3268,14 +3390,6 @@ static bool s5m2_vg_draw_path(S5M2MachineState *s, S5M2VgPath *path,
                (control & ~BIT(12)) != 0x113) {
         return false;
     }
-    /*
-     * The solid paint register holds straight ARGB. The image cache and LCD
-     * surface store premultiplied pixels for these source-over draws.
-     */
-    blend = texture || (!image && (color >> 24) != 255);
-    if (blend && !image) {
-        color = s5m2_argb_premultiply(color);
-    }
     for (unsigned i = 0; i < ARRAY_SIZE(matrix); i++) {
         matrix[i] = s5m2_vg_float(regs[S5M2_VG_PATH_MATRIX + i]);
     }
@@ -3315,24 +3429,31 @@ static bool s5m2_vg_draw_path(S5M2MachineState *s, S5M2VgPath *path,
             matrix[5] -= 320;
         }
     }
-    crossings = g_new(float, edges->len);
-    for (unsigned y = floorf(CLAMP(top + matrix[5], 0, height));
-         y < ceilf(CLAMP(bottom + matrix[5], 0, height)); y++) {
-        unsigned n = 0;
+    crossings = g_new(S5M2VgCrossing, edges->len);
+    first = floorf(CLAMP(top + matrix[5], 0, height));
+    last = ceilf(CLAMP(bottom + matrix[5], 0, height));
+    if (!image && non_zero) {
+        s5m2_vg_fill_coverage(edges, matrix, crossings, target, stride, width,
+                              first, last, color, target_alpha_first);
+        return true;
+    }
+
+    /*
+     * The solid paint register holds straight ARGB. The image cache and LCD
+     * surface store premultiplied pixels for these source-over draws.
+     */
+    blend = texture || (!image && (color >> 24) != 255);
+    if (blend && !image) {
+        color = s5m2_argb_premultiply(color);
+    }
+
+    for (unsigned y = first; y < last; y++) {
         float py = y + 0.5f - matrix[5];
+        unsigned count = s5m2_vg_scanline(edges, py, matrix[2], non_zero, crossings);
 
-        for (unsigned i = 0; i < edges->len; i++) {
-            S5M2VgEdge e = g_array_index(edges, S5M2VgEdge, i);
-
-            if ((e.a.y > py) != (e.b.y > py)) {
-                crossings[n++] = matrix[2] + e.a.x +
-                    (e.b.x - e.a.x) * (py - e.a.y) / (e.b.y - e.a.y);
-            }
-        }
-        qsort(crossings, n, sizeof(*crossings), s5m2_vg_compare_crossings);
-        for (unsigned i = 0; i + 1 < n; i += 2) {
-            unsigned start = ceilf(CLAMP(crossings[i] - 0.5f, 0, width));
-            unsigned end = ceilf(CLAMP(crossings[i + 1] - 0.5f, 0, width));
+        for (unsigned i = 0; i < count; i += 2) {
+            unsigned start = ceilf(CLAMP(crossings[i].x - 0.5f, 0, width));
+            unsigned end = ceilf(CLAMP(crossings[i + 1].x - 0.5f, 0, width));
 
             for (unsigned x = start; x < end; x++) {
                 uint8_t *dest = target + y * stride + x * 4;
@@ -3353,13 +3474,7 @@ static bool s5m2_vg_draw_path(S5M2MachineState *s, S5M2VgPath *path,
                         pixel = bswap32(pixel);
                     }
                 }
-                if (blend) {
-                    uint32_t background = ldl_le_p(dest);
-
-                    pixel = s5m2_argb_over(pixel, target_alpha_first ?
-                                           bswap32(background) : background);
-                }
-                stl_le_p(dest, target_alpha_first ? bswap32(pixel) : pixel);
+                s5m2_vg_store_pixel(dest, pixel, target_alpha_first, blend);
             }
         }
     }

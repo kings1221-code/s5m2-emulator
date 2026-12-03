@@ -6,6 +6,7 @@
 #   ./emulator/run.sh --full                   # boot the real firmware end to end
 #   ./emulator/run.sh --camera                 # boot V3.7 Linux and the three RTOS cores
 #   ./emulator/run.sh --camera-ui              # open the interactive camera from v37-rebuilt.raw
+#   ./emulator/run.sh --camera-ui --rear-controls # also open the macOS rear input panel
 #   ./emulator/run.sh --camera-ui --nand-raw FILE # open a modified NAND image
 #   ./emulator/run.sh --camera-ui --nand-raw FILE --nand-writeback # retain guest NAND writes
 #   ./emulator/run.sh --camera-ui --nand-raw FILE --boot-from-nand # load installed boot components
@@ -64,6 +65,9 @@ NAND_RAW="${S5M2_NAND_RAW:-}"
 NAND_WRITEBACK=0
 BOOT_FROM_NAND=0
 NAND_BOOT_TMP=""
+REAR_CONTROLS=0
+REAR_CONTROLS_TMP=""
+REAR_CONTROLS_PID=""
 PREVIEW_RGB=""
 ROOTFS1=""
 ROOTFS2=""
@@ -86,6 +90,7 @@ while [[ $# -gt 0 ]]; do
         --nand-raw) NAND_RAW="$2"; shift 2 ;;
         --nand-writeback) NAND_WRITEBACK=1; shift ;;
         --boot-from-nand) BOOT_FROM_NAND=1; shift ;;
+        --rear-controls) REAR_CONTROLS=1; shift ;;
         --preview-rgb) PREVIEW_RGB="$2"; shift 2 ;;
         --sd-image|--sd-image2)
             sd_image="${2:-}"
@@ -112,12 +117,32 @@ while [[ $# -gt 0 ]]; do
         --smoke)  MODE="smoke"; shift ;;
         --timeout) TIMEOUT="$2"; shift 2 ;;
         --qemu-args) shift; while [[ $# -gt 0 && "$1" != --* ]]; do QEMU_EXTRA+=("$1"); shift; done ;;
-        -h|--help) sed -n '2,37p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,38p' "$0"; exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 1 ;;
     esac
 done
 
 [[ -x "$QEMU" ]] || { echo "ERROR: $QEMU not built (run emulator/build.sh)" >&2; exit 1; }
+
+cleanup() {
+    if [[ -n "$REAR_CONTROLS_PID" ]]; then
+        kill "$REAR_CONTROLS_PID" 2>/dev/null || true
+        wait "$REAR_CONTROLS_PID" 2>/dev/null || true
+    fi
+    if [[ -n "$REAR_CONTROLS_TMP" ]]; then
+        rm -rf "$REAR_CONTROLS_TMP"
+    fi
+    if [[ -n "$NAND_BOOT_TMP" ]]; then
+        rm -rf "$NAND_BOOT_TMP"
+    fi
+}
+
+if [[ "$REAR_CONTROLS" == "1" ]]; then
+    [[ "$MODE" == "camera-ui" && "$(uname -s)" == "Darwin" ]] || {
+        echo "ERROR: --rear-controls requires --camera-ui on macOS" >&2
+        exit 1
+    }
+fi
 
 if [[ -n "$PREVIEW_RGB" ]]; then
     [[ "$MODE" == "camera-ui" && -f "$PREVIEW_RGB" ]] || {
@@ -144,7 +169,7 @@ if [[ "$BOOT_FROM_NAND" == "1" ]]; then
         exit 1
     }
     NAND_BOOT_TMP="$(mktemp -d "${TMPDIR:-/tmp}/s5m2-nand.XXXXXX")"
-    trap 'rm -rf "$NAND_BOOT_TMP"' EXIT
+    trap cleanup EXIT
     boot_dir="$NAND_BOOT_TMP/boot"
     python3 "$HERE/tools/prepare-nand-boot.py" "$NAND_RAW" "$boot_dir"
     KERNEL="$boot_dir/kernel.bin"
@@ -206,6 +231,23 @@ if [[ "$MODE" == "camera" ]]; then
 fi
 DISPLAY_OPT="${DISPLAY_OPT:-none}"
 
+prepare_rear_controls() {
+    "$HERE/rear-controls/build.sh" --if-needed
+    # Keep the Unix socket below macOS's path length limit, even in a deep worktree.
+    REAR_CONTROLS_TMP="$(mktemp -d /tmp/s5m2-rear.XXXXXX)"
+    trap cleanup EXIT
+    local qmp_socket="$REAR_CONTROLS_TMP/qmp.sock"
+    QEMU_EXTRA+=(-qmp "unix:$qmp_socket,server=on,wait=off")
+    printf 'Rear controls QMP: %s\n' "$qmp_socket" >&2
+    (
+        while [[ ! -S "$qmp_socket" ]]; do
+            sleep 0.1
+        done
+        "$HERE/rear-controls/open.sh" "$qmp_socket"
+    ) &
+    REAR_CONTROLS_PID=$!
+}
+
 run_with_timeout() {
     if [[ "$TIMEOUT" != "0" ]]; then
         "$@" & local pid=$!
@@ -215,7 +257,7 @@ run_with_timeout() {
         else
             wait "$pid"
         fi
-    elif [[ -n "$NAND_BOOT_TMP" ]]; then
+    elif [[ -n "$NAND_BOOT_TMP" || -n "$REAR_CONTROLS_TMP" ]]; then
         "$@"
     else
         exec "$@"
@@ -299,8 +341,6 @@ full|kernel)
                      -serial chardev:s5m2-console)
         echo "UART log: $LOG" >&2
     fi
-    RUN=( "$QEMU" -M s5m2 -m "$RAM" -smp "$SMP" -display "$DISPLAY_OPT" "${SERIAL_OPTS[@]}" \
-          "${BOOT[@]}" -no-reboot ${QEMU_EXTRA[@]+"${QEMU_EXTRA[@]}"} )
     if [[ "$FB_TEST" == "1" ]]; then
         export S5M2_FB_TEST=1
         echo "fb: test pattern 800x600x32 at 0x420000000" >&2
@@ -332,6 +372,11 @@ full|kernel)
         fi
         export S5M2_NAND_RAW="$NAND_RAW" S5M2_NAND_CMD=1
     fi
+    if [[ "$REAR_CONTROLS" == "1" ]]; then
+        prepare_rear_controls
+    fi
+    RUN=( "$QEMU" -M s5m2 -m "$RAM" -smp "$SMP" -display "$DISPLAY_OPT" "${SERIAL_OPTS[@]}" \
+          "${BOOT[@]}" -no-reboot ${QEMU_EXTRA[@]+"${QEMU_EXTRA[@]}"} )
     echo "qemu: ${RUN[*]}" >&2
     run_with_timeout "${RUN[@]}"
     ;;

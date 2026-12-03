@@ -162,9 +162,15 @@ def value_glyph(frame):
     return tuple(max(pixel(frame, x, y)) < 32 for y in range(80, 130) for x in range(850, 920))
 
 
-def complete_first_setup(camera, boot_timeout):
+def complete_first_setup(camera, boot_timeout, *, clock_prompt=True):
     def osd_page(label, message, page, key='ret', seconds=None):
         return camera.wait(label, camera.osd, lambda words: words[1:3] == [message, page], key, seconds)
+
+    def dismiss_setup(label):
+        result = camera.wait(label, camera.osd,
+                             lambda words: words[1:3] in ([0, 0x1173], [0, 0x1001]), 'ret')
+        if result[2] == 0x1173:
+            osd_page('Lens prompt dismissed', 0, 0x1001)
 
     osd_page('Initial time-zone prompt', 0x23c, 0x1001, None, boot_timeout)
     camera.screen('00-time-zone-prompt', lambda data:
@@ -178,6 +184,9 @@ def complete_first_setup(camera, boot_timeout):
     camera.screen('00a-time-zone-blend', lambda data:
                   pixel(data, 705, 480) == b'\x61' * 3 and
                   pixel(data, 730, 480) == b'\x0f' * 3)
+    if not clock_prompt:
+        dismiss_setup('Time zone confirmed')
+        return
     osd_page('Clock prompt', 0xe, 0x5a)
     osd_page('Clock editor', 0, 2)
     camera.screen('00b-clock-editor', lambda frame:
@@ -189,10 +198,7 @@ def complete_first_setup(camera, boot_timeout):
     camera.wait('Wheel adjusted the clock', camera.osd,
                 lambda words: words[1:3] == [0, 2] and words[5] != clock, 'wheel-up')
     osd_page('Clock saved', 0x9c, 2)
-    result = camera.wait('Clock confirmation dismissed', camera.osd,
-                         lambda words: words[1:3] in ([0, 0x1173], [0, 0x1001]), 'ret')
-    if result[2] == 0x1173:
-        osd_page('Lens prompt dismissed', 0, 0x1001)
+    dismiss_setup('Clock confirmation dismissed')
 
 
 def exercise(camera, boot_timeout, check_tdnr):

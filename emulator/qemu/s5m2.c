@@ -285,6 +285,8 @@ static const uint32_t s5m2_rtos_tramp[] = {
 #define S5M2_VIDRAM_SIZE     0x10000000ULL   /* 256 MB，覆盖 180 MB 视频区 */
 #define S5M2_LOWRAM_BASE     0x400000000ULL
 #define S5M2_LOWRAM_SIZE     0x03700000ULL    /* 到 0x4_03700000 为止，55 MiB */
+#define S5M2_BOOTROM_SIZE    (256 * KiB)
+#define S5M2_BOOTROM_MIRROR  0x08000000ULL
 /* RTOS 的 L2 表把 0x0..0x0FBC0000 恒等映射，期望 DRAM 就在那里。
  * 我们机器上那段只有 unknown_mmio，所以补两块 DRAM（避开 UART/GIC 窗口）。 */
 #define S5M2_RTOS_LODRAM1    0x000100000ULL   /* 0x0_00100000 */
@@ -2381,6 +2383,8 @@ typedef struct S5M2MachineState {
     S5M2Loader1CpuControl loader1_cpu;
     MemoryRegion unknown_mmio;
     MemoryRegion lowram;
+    MemoryRegion bootrom;
+    MemoryRegion bootrom_alias;
     MemoryRegion rtos_payload;
     MemoryRegion nand_status;
     MemoryRegion nand_layout;
@@ -7935,10 +7939,51 @@ static void s5m2_sd_boot_poll(void *opaque)
     async_run_on_cpu(qemu_get_cpu(0), s5m2_sd_start_linux, RUN_ON_CPU_HOST_PTR(s));
 }
 
+static void s5m2_map_bootrom(S5M2MachineState *s, const char *path)
+{
+    MemoryRegion *sysmem = get_system_memory();
+    g_autofree uint8_t *image = g_malloc(S5M2_BOOTROM_SIZE + 1);
+    FILE *input = fopen(path, "rb");
+    size_t size;
+
+    if (!input) {
+        error_report("s5m2: cannot open S5M2_BOOTROM '%s': %s",
+                     path, strerror(errno));
+        exit(EXIT_FAILURE);
+    }
+
+    /* Read one extra byte to detect oversized dumps without buffering them. */
+    size = fread(image, 1, S5M2_BOOTROM_SIZE + 1, input);
+    if (ferror(input)) {
+        error_report("s5m2: cannot read S5M2_BOOTROM '%s': %s",
+                     path, strerror(errno));
+        fclose(input);
+        exit(EXIT_FAILURE);
+    }
+    fclose(input);
+    if (!size || size > S5M2_BOOTROM_SIZE) {
+        error_report("s5m2: S5M2_BOOTROM '%s' must contain 1 to 262144 bytes",
+                     path);
+        exit(EXIT_FAILURE);
+    }
+
+    memory_region_init_rom(&s->bootrom, NULL, "s5m2.bootrom",
+                           S5M2_BOOTROM_SIZE, &error_fatal);
+    memcpy(memory_region_get_ram_ptr(&s->bootrom), image, size);
+    memory_region_init_alias(&s->bootrom_alias, OBJECT(s), "s5m2.bootrom-alias",
+                             &s->bootrom, 0, S5M2_BOOTROM_SIZE);
+    memory_region_add_subregion_overlap(sysmem, 0, &s->bootrom, 2);
+    memory_region_add_subregion_overlap(sysmem, S5M2_BOOTROM_MIRROR,
+                                        &s->bootrom_alias, 2);
+    info_report("s5m2: mapped Mask Boot ROM (%zu bytes) at 0x0 and 0x08000000",
+                size);
+}
+
 static void s5m2_init(MachineState *machine)
 {
     S5M2MachineState *s = S5M2_MACHINE(machine);
     MemoryRegion *sysmem = get_system_memory();
+    const char *bootrom = getenv("S5M2_BOOTROM");
     const char *rtos = getenv("S5M2_RTOS");
     bool sd_boot = getenv("S5M2_RTOS_SD_BOOT") != NULL;
     bool sd_bundle = getenv("S5M2_RTOS_SD_BUNDLE") != NULL;
@@ -8015,6 +8060,10 @@ static void s5m2_init(MachineState *machine)
                           S5M2_VIDRAM_BASE, S5M2_VIDRAM_SIZE);
         info_report("s5m2: 视频缓冲实验 RAM @0x%" HWADDR_PRIx " +0x%" HWADDR_PRIx,
                     (hwaddr)S5M2_VIDRAM_BASE, (hwaddr)S5M2_VIDRAM_SIZE);
+    }
+
+    if (bootrom) {
+        s5m2_map_bootrom(s, bootrom);
     }
 
     if (rtos_board && (has_payload || getenv("S5M2_RTOS_HIRAM"))) {

@@ -286,13 +286,13 @@ def check_handoff(qmp, work, output, timeout):
             "guest RTOS published 0xbeefcafe at 0x0840fff0\n")
 
 
-def check_stock_ui(qmp, output, *, menu, playback):
+def check_stock_ui(qmp, output, *, menu, playback, micon_status=None):
     spec = spec_from_file_location("camera_ui", Path(__file__).with_name("camera-ui.py"))
     ui = module_from_spec(spec)
     spec.loader.exec_module(ui)
     camera = ui.Camera(None, output, 35)
     camera.command = qmp
-    ui.complete_first_setup(camera, 120)
+    ui.complete_first_setup(camera, 120, clock_prompt=micon_status != "010000")
     if playback:
         camera.wait("Camera services ready", lambda: camera.words(0x4150CD510, 1),
                     lambda words: words == [5], seconds=90)
@@ -380,7 +380,8 @@ def verify_loader1(args, work, output, *, ui_check=None):
         if ui_check is not None:
             ui_check(qmp, output)
         elif args.menu or args.playback:
-            check_stock_ui(qmp, output, menu=args.menu, playback=args.playback)
+            check_stock_ui(qmp, output, menu=args.menu, playback=args.playback,
+                           micon_status=args.micon_status)
         else:
             time.sleep(args.loader1_seconds)
         qmp("stop")

@@ -61,6 +61,8 @@ python3 emulator/tests/stock-capture.py
 
 真机探测还记录了 `0x0dff4000` 的 Boot Mode Strap 值 `0x70000007`，其低 4 位对应 NAND 启动模式 7。Boot ROM 和 NFC 共用的暂存 SRAM 可读窗口为 `0x18000000` 至 `0x18007fff`，访问 `0x18008000` 会触发总线挂起。 [真机探测记录](https://github.com/wynnmod/s5m2-emulator/pull/4)
 
+直接运行 QEMU 时，可以通过 `S5M2_BOOTROM=/path/to/bootrom.bin` 将已有的 Mask Boot ROM 转储以只读方式映射到 `0x00000000`，并在 `0x08000000` 提供同一份内容的镜像。映射窗口为 256 KiB，接受去掉尾部填充的转储，较短镜像的尾部补零。可运行 `python3 emulator/tests/bootrom.py` 用合成数据验证映射、写保护和输入校验。
+
 DDR PHY 用理想通道和近似时延响应训练流程。真实 PHY 微码执行和电气校准仍待验证。测试覆盖损坏微码、独立通道应答及确认时序。真机保留模式下的 1215 项校准记录可以用测试的 `--capture` 独立核对。
 
 ## 单独的 U-Boot 对照

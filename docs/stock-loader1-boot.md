@@ -55,7 +55,11 @@ python3 emulator/tests/stock-capture.py
 | 在 CPU3 启动 U-Boot 和 Linux | 独立断点记录到 CPU2 上的 RTOS 通过 PSCI 请求启动 CPU3，原厂 Loader1 释放 CPU3，CPU3 进入 U-Boot 的地址为 `0x400180000`。菜单运行的 `uart.log` 记录了原厂 U-Boot 版本和 `Starting kernel ...`，`cpu3.txt` 记录了 Linux 内核 PC。独立运行的 Linux 日志还记录了挂载 squashfs 以及执行 `/sbin/init`。 |
 | 打开原厂菜单 | 用按键进入 `Image Quality 1`，在 `stock-menu.ppm` 保存经菜单特征像素核对的 960 × 640 LCD 画面，在 `result.txt` 记录验证结果。 |
 
-五种 UART5 副控制器应答的数据来自真机运行态 SRAM 缓存。`--micon-status` 单独指定命令 `0x4e` 的三个字节。示例的全零是实验输入，这三个字节缺少真机记录。去掉该选项可观察原厂等待超时后的处理。获取有地址标注的真机 `0x400080050` 三字节记录或对应的 UART5 帧，可进一步核对。命令 `0x5a` 是启动通知，Loader1 检查四字节传输是否成功。次核的复位地址按 Loader1 写入的 SRAM 向量建模，硅片上的地址重映射尚未核实。
+五种 UART5 副控制器应答的数据来自真机运行态 SRAM 缓存。`--micon-status` 单独指定命令 `0x4e` 的三个字节。示例的全零是实验输入。去掉该选项可观察原厂等待超时后的处理。命令 `0x5a` 是启动通知，Loader1 检查四字节传输是否成功。次核的复位地址按 Loader1 写入的 SRAM 向量建模，硅片上的地址重映射尚未核实。
+
+另一台零售 S5M2 V3.7 的两次独立开机采集中，USB 服务模式（`04DA:2370`）的 `0x75` 只读命令均在 `0x400080050` 读到 `01 00 00`。在模拟器中使用 `--micon-status 010000` 时，确认时区后会跳过时钟提示，仍可进入原厂菜单。该机从 `0x08400000` 导出的 4 KiB SRAM 与随库快照有 4,089 字节一致，次核向量和 RTOS 入口也一致。 [采集记录与启动验证](https://github.com/wynnmod/s5m2-emulator/pull/4)
+
+真机探测还记录了 `0x0dff4000` 的 Boot Mode Strap 值 `0x70000007`，其低 4 位对应 NAND 启动模式 7。Boot ROM 和 NFC 共用的暂存 SRAM 可读窗口为 `0x18000000` 至 `0x18007fff`，访问 `0x18008000` 会触发总线挂起。 [真机探测记录](https://github.com/wynnmod/s5m2-emulator/pull/4)
 
 DDR PHY 用理想通道和近似时延响应训练流程。真实 PHY 微码执行和电气校准仍待验证。测试覆盖损坏微码、独立通道应答及确认时序。真机保留模式下的 1215 项校准记录可以用测试的 `--capture` 独立核对。
 

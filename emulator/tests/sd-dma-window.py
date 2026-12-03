@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the SD DDR bank switches through the guest SMC conduit."""
+"""Exercise the SD DDR bank switches through guest SMC and Loader1 MMIO."""
 
 import argparse
 from contextlib import ExitStack
@@ -47,7 +47,7 @@ def kernel():
     return struct.pack(f'<{len(code)}I', *code)
 
 
-def check(qmp, directory):
+def check(q, qmp, directory):
     result = directory / 'result.bin'
     expected = (0, 0, -2, 0x10001)
     qmp('cont')
@@ -67,8 +67,19 @@ def check(qmp, directory):
 
     assert windows() == {1: DDR + BANK_SIZE, 2: DDR}, windows()
     qmp('stop')
+    assert q('readq 0x140fc0d0') == BANK_SIZE
+    assert q('readq 0x140fc0f0') == 0
+    q(f'writeq 0x140fc0f0 {BANK_SIZE:#x}')
+    q('writeq 0x140fc0d0 0')
+    assert windows() == {1: DDR, 2: DDR + BANK_SIZE}, windows()
+    assert q('readq 0x140fc0f0') == BANK_SIZE
+    assert q('readq 0x140fc0d0') == 0
+    q('writel 0x140fc0f4 0x1')
+    assert q('readq 0x140fc0f0') == (1 << 32) | BANK_SIZE
+    assert windows() == {1: DDR, 2: DDR + BANK_SIZE}, windows()
     qmp('system_reset')
     assert windows() == {1: DDR, 2: DDR}, windows()
+    assert q('readq 0x140fc0d0') == q('readq 0x140fc0f0') == 0
 
 
 def main():
@@ -86,15 +97,17 @@ def main():
         cmd = [str(args.qemu.resolve()), '-M', 's5m2', '-m', '4041M', '-S',
                '-kernel', 'kernel.bin', '-dtb', str(dtb), '-display', 'none',
                '-serial', 'none', '-monitor', 'none',
-               '-qmp', 'unix:qmp.sock,server=on,wait=off']
+               '-qmp', 'unix:qmp.sock,server=on,wait=off',
+               '-qtest', 'unix:qtest.sock,server=on,wait=off', '-qtest-log', os.devnull]
         for index in range(2):
             cmd.extend(('-drive', f'if=sd,index={index},file=sd{index}.raw,format=raw'))
         with subprocess.Popen(cmd, cwd=directory, env=env) as process:
             try:
                 with ExitStack() as stack:
                     qmp_socket = connect(directory / 'qmp.sock', process, stack)
-                    _, qmp = clients(qmp_socket, None)
-                    check(qmp, directory)
+                    qtest = connect(directory / 'qtest.sock', process, stack)
+                    q, qmp = clients(qmp_socket, qtest)
+                    check(q, qmp, directory)
                     qmp('quit')
             finally:
                 if process.poll() is None:

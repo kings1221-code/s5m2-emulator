@@ -47,6 +47,8 @@ brew install ninja pkg-config glib pixman dtc jpeg-turbo lz4
 
 ### 走一遍相机菜单
 
+相机模式和原厂 Loader1 启动时，卡槽 1 默认插入一张 4 GiB FAT32 SDHC 卡。首次启动会创建 `work/sd/slot1.raw` 并放入一张回放样图，下次启动复用同一镜像。使用 `--no-card` 可测试空卡槽。在 `run.sh` 中用 `--sd-image` 指定自己的卡，在 Loader1 验证器中用 `--card`。
+
 1. 点击 QEMU 窗口取得焦点。在时区提示按 Enter，用方向键选择并确认。时钟页可滚动改值，按 Enter 保存并确认完成提示。
 2. 如出现镜头信息页，选右侧的 `No` 并确认。看到曝光信息后按 Enter 打开菜单。
 3. 从初始曝光 P 的取景页打开菜单，按右键移入曝光模式行，再进入候选项。向下选择 A 并确认，按空格回到取景。曝光标记应显示 A。切换页面时等高亮或文字更新，再按下一键。
@@ -61,15 +63,28 @@ brew install ninja pkg-config glib pixman dtc jpeg-turbo lz4
 | P、A、S、M、V | 照片程序、光圈优先、快门优先、手动、创意视频模式 |
 | 1、2 | 单拍、连拍驱动选择 |
 
-### 同时打开 macOS 机背输入面板
+### macOS 机背输入面板
 
-构建 QEMU 后，从本仓库根目录运行以下命令。首次启动会构建面板，随后打开相机窗口和机背面板。面板会自动连接本次启动的相机。
+构建 QEMU 后，从本仓库根目录运行以下命令，同时打开相机窗口和机背输入面板。首次启动会构建面板，面板会自动连接本次启动的相机。
 
 ```sh
 ./emulator/run.sh --camera-ui --rear-controls
 ```
 
-相机画面出现后，可在面板点击 MENU/SET、方向键、快门、回放或 DISP.。如果要连接一台已经在运行的模拟器，可在面板中输入该实例的 QMP 套接字路径并点击「连接」。联合启动命令会在终端打印 `Rear controls QMP` 路径。
+按[原厂 Loader1 启动说明](docs/stock-loader1-boot.md)构建新版 QEMU，以 `--menu --observe` 打开相机窗口。出现原厂菜单后，在另一个终端从仓库根目录运行以下命令。
+
+```sh
+./emulator/rear-controls/build.sh
+open "work/S5M2 Rear Controls.app"
+```
+
+面板自动连接本工作树最近打开的 Loader1 观察窗口。多个实例同时运行时，可在面板输入指定实例 `observer.txt` 首行的 QMP 路径并点击「连接」。联合启动命令会在终端打印 `Rear controls QMP` 路径。
+
+点击「半按快门」会短暂闭合半按触点，点击「按快门」会同时闭合半按和全按触点。两种操作均自动释放。
+
+回放、Q、MENU/SET、DISP.、取消/删除和四向按压都通过 QEMU 传给固件。DISP. 使用键盘 D 切换取景信息。面板的两个旋转按钮借用上下键逐项移动。独立旋转编码器、LVF、AF 模式和 AF ON 的硬件接线仍待实现。
+
+Loader1 和 `--camera-ui` 都已验证从卡槽 1 回放已有 JPEG。使用随库测试场景时，原厂 Loader1 启动的相机也可向空卡拍摄新 JPEG，并在冷启动后回放。自动验证和手动拍摄的命令见[原厂启动说明](docs/stock-loader1-boot.md#验证拍摄并回放新照片)。
 
 ### 回放一张照片
 
@@ -105,6 +120,7 @@ PY
 
 | 目的 | 入口 |
 | --- | --- |
+| 从原厂 Loader1 启动四个核心并进入相机菜单 | [原厂 Loader1 启动验证](docs/stock-loader1-boot.md) |
 | 用原厂菜单安装 V3.7 并从目标 NAND 重启 | [V3.6 升级流程](emulator/README.md#用原厂菜单从-v36-升级到-v37) |
 | 换 NAND 或 RTOS、观察运行状态、保存屏幕 | [固件验证与运行观测](docs/firmware-testing.md) |
 | 构建、定位源码、跑硬件或菜单回归 | [模拟器开发手册](emulator/README.md) |

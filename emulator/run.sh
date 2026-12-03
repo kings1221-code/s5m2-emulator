@@ -10,9 +10,11 @@
 #   ./emulator/run.sh --camera-ui --nand-raw FILE # open a modified NAND image
 #   ./emulator/run.sh --camera-ui --nand-raw FILE --nand-writeback # retain guest NAND writes
 #   ./emulator/run.sh --camera-ui --nand-raw FILE --boot-from-nand # load installed boot components
+#   ./emulator/run.sh --camera-ui --rtos-from-sd # use the SD RTOS verifier to provide boot stages
 #   ./emulator/run.sh --camera-ui --preview-rgb FILE # use a 960x640 RGB24 frame for preview
 #   ./emulator/run.sh --camera-ui --sd-image FILE # attach a writable raw card image to slot 1
 #   ./emulator/run.sh --camera-ui --sd-image2 FILE # attach a writable raw card image to slot 2
+#   ./emulator/run.sh --camera-ui --no-card    # leave both slots empty
 #   ./emulator/run.sh --full --display cocoa   # same, with a window (macOS)
 #   ./emulator/run.sh --full --rtos-payload FILE --ram 512M
 #                                              # stage the V3.7 compress_pr component
@@ -64,11 +66,14 @@ RTOS_LZ4="${S5M2_RTOS_LZ4:-}"
 NAND_RAW="${S5M2_NAND_RAW:-}"
 NAND_WRITEBACK=0
 BOOT_FROM_NAND=0
+RTOS_SD_BOOT=0
+RTOS_SD_BUNDLE=0
 NAND_BOOT_TMP=""
 REAR_CONTROLS=0
 REAR_CONTROLS_TMP=""
 REAR_CONTROLS_PID=""
 PREVIEW_RGB=""
+NO_CARD=0
 ROOTFS1=""
 ROOTFS2=""
 SERIAL=""
@@ -91,7 +96,10 @@ while [[ $# -gt 0 ]]; do
         --nand-writeback) NAND_WRITEBACK=1; shift ;;
         --boot-from-nand) BOOT_FROM_NAND=1; shift ;;
         --rear-controls) REAR_CONTROLS=1; shift ;;
+        --rtos-from-sd) RTOS_SD_BOOT=1; shift ;;
+        --rtos-bundle) RTOS_SD_BOOT=1; RTOS_SD_BUNDLE=1; shift ;;
         --preview-rgb) PREVIEW_RGB="$2"; shift 2 ;;
+        --no-card) NO_CARD=1; shift ;;
         --sd-image|--sd-image2)
             sd_image="${2:-}"
             [[ -f "$sd_image" && -r "$sd_image" && -w "$sd_image" ]] || {
@@ -144,6 +152,20 @@ if [[ "$REAR_CONTROLS" == "1" ]]; then
     }
 fi
 
+sd_supplied=0
+for option in ${QEMU_EXTRA[@]+"${QEMU_EXTRA[@]}"}; do
+    case ",$option," in *,if=sd,*|,sd-card,*) sd_supplied=1 ;; esac
+done
+if [[ "$NO_CARD" == 1 && "$sd_supplied" == 1 ]]; then
+    echo "ERROR: --no-card conflicts with an explicit SD image" >&2
+    exit 1
+fi
+if [[ ( "$MODE" == camera-ui || "$MODE" == camera ) && "$NO_CARD" == 0 &&
+      "$sd_supplied" == 0 && "$RTOS_SD_BOOT" == 0 ]]; then
+    sd_image="$(python3 "$HERE/tools/make-sd-card.py" --ensure-default)"
+    QEMU_EXTRA+=(-drive "if=sd,index=0,file=${sd_image//,/,,},format=raw")
+fi
+
 if [[ -n "$PREVIEW_RGB" ]]; then
     [[ "$MODE" == "camera-ui" && -f "$PREVIEW_RGB" ]] || {
         echo "ERROR: --preview-rgb requires --camera-ui and a local RGB24 image" >&2
@@ -159,6 +181,27 @@ if [[ "$NAND_WRITEBACK" == "1" ]]; then
         exit 1
     }
     export S5M2_NAND_WRITEBACK=1
+fi
+
+if [[ "$RTOS_SD_BUNDLE" == "1" ]]; then
+    if [[ -n "$NAND_RAW" || "$NAND_WRITEBACK" == "1" ]]; then
+        echo "ERROR: --rtos-bundle carries the NAND image on the SD card" >&2
+        exit 1
+    fi
+    export S5M2_RTOS_SD_BUNDLE=1
+else
+    unset S5M2_RTOS_SD_BUNDLE
+fi
+
+if [[ "$RTOS_SD_BOOT" == "1" ]]; then
+    if [[ "$MODE" != "camera-ui" || "$BOOT_FROM_NAND" == "1" ||
+          -n "$RTOS" || -n "$RTOS_PAYLOAD" || -n "$RTOS_LZ4" ]]; then
+        echo "ERROR: --rtos-from-sd requires --camera-ui and no host RTOS images" >&2
+        exit 1
+    fi
+    export S5M2_RTOS_SD_BOOT=1
+else
+    unset S5M2_RTOS_SD_BOOT
 fi
 
 if [[ "$BOOT_FROM_NAND" == "1" ]]; then
@@ -186,14 +229,16 @@ if [[ "$MODE" == "camera-ui" ]]; then
     # Let the RTOS initialize ICC before Linux userspace sends its startup event.
     CAMERA_ROOT_DELAY=" rootdelay=30"
     MODE="camera"
-    if [[ -z "$NAND_RAW" ]]; then
-        NAND_RAW="$REPO/work/nand/v37-rebuilt.raw"
-        [[ -f "$NAND_RAW" ]] || python3 "$HERE/tools/prepare-runtime.py"
+    if [[ "$RTOS_SD_BUNDLE" == "0" ]]; then
+        if [[ -z "$NAND_RAW" ]]; then
+            NAND_RAW="$REPO/work/nand/v37-rebuilt.raw"
+            [[ -f "$NAND_RAW" ]] || python3 "$HERE/tools/prepare-runtime.py"
+        fi
+        if [[ ! -f "$NAND_RAW" ]]; then
+            echo "ERROR: --camera-ui requires a NAND image at $NAND_RAW (run emulator/tools/prepare-runtime.py for the stock image)" >&2
+            exit 1
+        fi
     fi
-    [[ -f "$NAND_RAW" ]] || {
-        echo "ERROR: --camera-ui requires a NAND image at $NAND_RAW (run emulator/tools/prepare-runtime.py for the stock image)" >&2
-        exit 1
-    }
     export S5M2_DISP=1 S5M2_GPU_VG=gc355 S5M2_MICON=1 S5M2_I2C=1
     export S5M2_KEYS=1 S5M2_BIS_SPI=1 S5M2_SENSOR_SYNC=1
 fi
@@ -203,7 +248,7 @@ if [[ "$MODE" == "camera" ]]; then
     # RTOS 世界的缓冲（图像/视频）落在 0x4_2Cxxxxxx–0x4_2DExxxxx，
     # 512 MB 窗口盖不住，写会静默丢失；默认给 1 GiB。
     [[ "$RAM" != "160M" ]] || RAM=1G
-    if [[ -z "$RTOS_PAYLOAD" && -z "$RTOS_LZ4" ]]; then
+    if [[ "$RTOS_SD_BOOT" == "0" && -z "$RTOS_PAYLOAD" && -z "$RTOS_LZ4" ]]; then
         RTOS_PAYLOAD="$REPO/work/dec/all/06_compress_pr.bin"
         [[ -f "$RTOS_PAYLOAD" ]] || python3 "$HERE/tools/prepare-runtime.py"
     fi
@@ -306,7 +351,7 @@ full|kernel)
         RAM="${RAM:-256M}"
         [[ "$RAM" == "160M" ]] && RAM=256M     # see the header comment
         SMP="${SMP:-4}"                        # RTOS needs all four cores
-        [[ -z "$RTOS" && -f "$REPO/artifacts/ram/rtos.bin" ]] && \
+        [[ "$RTOS_SD_BOOT" == "0" && -z "$RTOS" && -f "$REPO/artifacts/ram/rtos.bin" ]] && \
             RTOS="$REPO/artifacts/ram/rtos.bin"
         SERIAL="${SERIAL:-stdio}"
         if [[ -z "$APPEND" ]]; then
@@ -366,7 +411,7 @@ full|kernel)
         export S5M2_RTOS_LZ4="$RTOS_LZ4"
     fi
     if [[ -n "$NAND_RAW" ]]; then
-        if [[ -z "${S5M2_RTOS:-}" || ! -f "$NAND_RAW" ]]; then
+        if [[ ( "$RTOS_SD_BOOT" == "0" && -z "${S5M2_RTOS:-}" ) || ! -f "$NAND_RAW" ]]; then
             echo "ERROR: --nand-raw requires an RTOS image and a local NAND image" >&2
             exit 1
         fi

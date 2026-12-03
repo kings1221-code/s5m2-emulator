@@ -55,6 +55,7 @@
 #include "target/arm/cpu.h"
 #include "target/arm/cpu-qom.h"
 #include "target/arm/gtimer.h"
+#include <zlib.h>
 
 /* ---- device tree constants -------------------------------------------- */
 #define S5M2_PROBE_BASE      0x0E000000ULL
@@ -66,6 +67,11 @@
  * 但 U-Boot 把 rfs1/rfs2 放在 0x4_012A0000 / 0x4_016A0000，内核的 slram
  * 驱动要能读到它们。真实板子上这块也是物理内存。 */
 #define S5M2_RTOS_BASE       0x40F926000ULL   /* storage table entry 0     */
+#define S5M2_RTOS_V37_SIZE    0x1A5200
+#define S5M2_RTOS_MAILBOX     0x08400200ULL
+#define S5M2_SD_BUNDLE_ADDR   0x406000000ULL
+#define S5M2_SD_BUNDLE_LIMIT  0x6000000U
+#define S5M2_SD_BUNDLE_HEADER 0x200U
 /* RTOS 在 MMU 关闭阶段 VA=PA，所以它访问的 0x1_xxx 必须是真内存 */
 #define S5M2_RTOS_HIRAM      0x100000000ULL   /* 0x1_00000000：覆盖 RTOS 用到的全部 0x1_xxx */
 #define S5M2_RTOS_HIRAM_SIZE 0x20000000ULL   /* 512 MiB */
@@ -312,8 +318,6 @@ static const uint32_t s5m2_rtos_tramp[] = {
 #define S5M2_APP_TIMER_SPI  215
 #define S5M2_PERI_TIMER_SPI 224
 #define S5M2_RTOS_TICK_SPI   227
-#define S5M2_RTOS_TICK_HZ    6750000U
-#define S5M2_APP_TIMER_HZ    27000000U
 #define S5M2_TICK_RELOAD     BIT(4)
 #define S5M2_TICK_IRQ_EN     BIT(3)
 #define S5M2_TICK_UNDERFLOW  BIT(2)
@@ -408,6 +412,9 @@ static const uint32_t s5m2_rtos_tramp[] = {
 #define S5M2_BIS_WORK         0x10000
 #define S5M2_BIS_REPLY        0x18000
 #define S5M2_BIS_OUTPUT       0x1A000
+#define S5M2_BIS_COMMANDS     (S5M2_BIS_WORK + 0x4e50)
+#define S5M2_BIS_OUTPUT_HEADER (S5M2_BIS_WORK + 0x5260)
+#define S5M2_BIS_SLOTS        64
 #define S5M2_BIS_SPI_BASE     0x0f001000
 #define S5M2_SENTOP_BASE      0x16000000ULL
 #define S5M2_SENTOP_SIZE      0x400
@@ -420,18 +427,32 @@ static const uint32_t s5m2_rtos_tramp[] = {
 #define S5M2_VMI0_MASK        0x11
 #define S5M2_SGVHD_ENABLE     0x160
 #define S5M2_SGVHD_STATUS     0x164
+#define S5M2_VHDSGCTL         0x168
+#define S5M2_SG_SET           0x170
+#define S5M2_SG_VADDR         0x180
 #define S5M2_SEN_G_STATUS     0x1a0
 #define S5M2_SG_VD_MASK       0x01010101U
 #define S5M2_SG_VD_INTID      0xb5
 #define S5M2_SG_REFRESH_HZ    60
 #define S5M2_SG_PERIOD_NS     (NANOSECONDS_PER_SECOND / S5M2_SG_REFRESH_HZ)
 #define S5M2_SG_VDOCYC        0x18
+#define S5M2_SG_VDOW          0x1c
 #define S5M2_SG_HDOCYC        0x28
+#define S5M2_SG_CTL1          0x0c
+#define S5M2_SG_CTL4          0x58
+#define S5M2_SG_VDOWCYC       0x5c
 #define S5M2_SSG_MAX_CHANNELS 8
 #define S5M2_SSG_MAX_STRIDE  0x200
 #define S5M2_SSG_DELAY_TRIGGER 0x6400
 #define S5M2_SSG_DELAY_STRIDE  0x20
 #define S5M2_SSG_DELAY_CHANNELS 32
+#define S5M2_SSG_COUNTER_ENABLE  0x6200
+#define S5M2_SSG_COUNTER_STATUS  0x6280
+#define S5M2_SSG_COUNTER_TRIGGER 0x6900
+#define S5M2_SSG_COUNTER_LIMIT   0x6904
+#define S5M2_SSG_COUNTER_CLEAR   0x6910
+#define S5M2_SSG_COUNTER_INTID   0x9f
+#define S5M2_SSG_COUNTER_HZ      27000000
 #define S5M2_PAYLOAD_SOURCE  0x42D0E0000ULL
 #define S5M2_PAYLOAD_DEST    0x41CA36000ULL
 #define S5M2_PAYLOAD_OFFSET  0x800
@@ -523,6 +544,11 @@ struct S5M2UsioUartState {
     uint8_t rxbuf[256];
     unsigned rx_head, rx_tail;
     uint8_t micon_request[8];
+    uint8_t loader1_micon_body[35];
+    bool loader1_micon_body_valid;
+    uint8_t loader1_micon_latch;
+    bool loader1_micon_status_valid;
+    uint32_t loader1_micon_status;
     unsigned micon_request_len;
     S5M2MiconRtc *rtc;
     uint16_t body_battery_adc;
@@ -562,7 +588,8 @@ static void s5m2_uart_update_irqs(S5M2UsioUartState *s)
     /* The DTB wires level-high IRQs. RX stays asserted until the guest
      * drains the FIFO, and TX stays asserted while its ready IRQ is enabled. */
     if (s->index == S5M2_MICON_UART ||
-        (s->index == S5M2_RTOS_UART && getenv("S5M2_RTOS"))) {
+        (s->index == S5M2_RTOS_UART &&
+         (getenv("S5M2_RTOS") || getenv("S5M2_RTOS_SD_BOOT")))) {
         /* The RTOS UART handlers acknowledge Group 1 interrupts. */
         if (rx) {
             s5m2_rtos_irq_group1(S5M2_UART_IRQ_RX + s->index +
@@ -785,6 +812,52 @@ static void s5m2_micon_reply(S5M2UsioUartState *s)
         [11] = 0x800, /* Display / delete (menu return) rocker, centered. */
     };
     int size;
+
+    /* The Loader1 profile stores the bodies of its five cached replies,
+     * in the same order as the cache records in SRAM. */
+    static const struct {
+        uint8_t command, bytes;
+    } loader1_replies[] = {
+        { 0x4b, 3 }, { 0x4a, 23 }, { 0x40, 3 }, { 0x42, 3 }, { 0x17, 3 },
+    };
+
+    if (s->loader1_micon_body_valid) {
+        size_t offset = 0;
+
+        /* Boot status is stored by Loader1 in DRAM, outside the SRAM capture. */
+        if (response[0] == 0x4e && s->micon_request[1] == 1 &&
+            s->loader1_micon_status_valid) {
+            response[1] = s->loader1_micon_status >> 16;
+            stw_be_p(response + 2, s->loader1_micon_status);
+            s5m2_uart_receive(s, response, 4);
+            return;
+        }
+        if (response[0] == 0x5a) {
+            /* Loader1 sends its startup notification and awaits a four-byte ACK. */
+            s5m2_uart_receive(s, response, 4);
+            return;
+        }
+        for (unsigned i = 0; i < ARRAY_SIZE(loader1_replies); i++) {
+            unsigned length = loader1_replies[i].bytes;
+
+            if (s->micon_request[0] == loader1_replies[i].command) {
+                memcpy(response + 1, s->loader1_micon_body + offset, length);
+                if (response[0] == 0x4b) {
+                    if (s->micon_request[1] == 1) {
+                        uint8_t mask = s->micon_request[3];
+                        s->loader1_micon_latch = (s->loader1_micon_latch & ~mask) |
+                                                 (s->micon_request[2] & mask);
+                    }
+                    response[1] = s->loader1_micon_latch;
+                }
+                s5m2_uart_receive(s, response, 1 + length);
+                info_report("s5m2: Loader1 Micon command %#x, %u-byte reply",
+                            response[0], 1 + length);
+                return;
+            }
+            offset += length;
+        }
+    }
 
     switch (s->micon_request[0]) {
     case 0x03:
@@ -1020,6 +1093,29 @@ static void s5m2_uart_realize(DeviceState *dev, Error **errp)
     S5M2UsioUartState *s = S5M2_USIO_UART(dev);
 
     s->micon = s->index == S5M2_MICON_UART && getenv("S5M2_MICON");
+    if (s->micon && getenv("S5M2_LOADER1_MICON")) {
+        const char *path = getenv("S5M2_LOADER1_MICON");
+        g_autofree char *body = NULL;
+        gsize size;
+
+        if (!g_file_get_contents(path, &body, &size, NULL) ||
+            size != sizeof(s->loader1_micon_body)) {
+            error_setg(errp, "expected a %zu-byte Loader1 Micon profile",
+                       sizeof(s->loader1_micon_body));
+            return;
+        }
+        memcpy(s->loader1_micon_body, body, size);
+        s->loader1_micon_body_valid = true;
+        const char *status = getenv("S5M2_LOADER1_MICON_STATUS");
+        if (status) {
+            if (qemu_strtoui(status, NULL, 16, &s->loader1_micon_status) ||
+                s->loader1_micon_status > 0xffffff) {
+                error_report("s5m2: invalid 24-bit Loader1 Micon status");
+                exit(EXIT_FAILURE);
+            }
+            s->loader1_micon_status_valid = true;
+        }
+    }
     memory_region_init_io(&s->iomem, OBJECT(dev), &s5m2_uart_ops, s,
                           TYPE_S5M2_USIO_UART, S5M2_UART_STRIDE);
     sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
@@ -1048,6 +1144,7 @@ static void s5m2_uart_reset(DeviceState *dev)
 {
     S5M2UsioUartState *s = S5M2_USIO_UART(dev);
 
+    s->loader1_micon_latch = s->loader1_micon_body[0];
     s->keys_down = 0;
     s->keys_pending = 0;
     memset(s->key_reports, 0, sizeof(s->key_reports));
@@ -1627,13 +1724,31 @@ typedef struct S5M2VmiCompare {
     bool configured, fired;
 } S5M2VmiCompare;
 
+typedef struct S5M2SgEdge {
+    QEMUTimer event;
+    struct S5M2SensorTiming *timing;
+    unsigned channel;
+    bool falling;
+} S5M2SgEdge;
+
+typedef struct S5M2SgSignal {
+    QEMUTimer frame;
+    S5M2SgEdge edges[2];
+    struct S5M2SensorTiming *timing;
+    int64_t next_frame_ns;
+    unsigned channel;
+    unsigned delay_lines;
+    bool select_falling;
+} S5M2SgSignal;
+
 typedef struct S5M2SensorTiming {
     MemoryRegion mmio;
-    QEMUTimer frame;
     qemu_irq irq;
     struct S5M2MachineState *machine;
     int64_t frame_start_ns;
     S5M2VmiCompare vmi[2];
+    S5M2SgSignal sg[4];
+    bool invert_sg_test;
     uint32_t regs[S5M2_SENTOP_SIZE / sizeof(uint32_t)];
     uint32_t running;
 } S5M2SensorTiming;
@@ -1646,6 +1761,15 @@ typedef struct S5M2SensorBank {
     uint32_t regs[S5M2_SSG_MAX_CHANNELS * S5M2_SSG_MAX_STRIDE / sizeof(uint32_t)];
 } S5M2SensorBank;
 
+typedef struct S5M2SsgCounter {
+    QEMUTimer timer;
+    qemu_irq irq;
+    uint32_t limit;
+    uint32_t enable;
+    uint32_t status;
+    bool running;
+} S5M2SsgCounter;
+
 #define S5M2_SEN_PWCH_BASE    0x16007000
 #define S5M2_SEN_PWCH_STRIDE  0x100
 #define S5M2_SEN_PWCH_IRQ     0x20
@@ -1653,6 +1777,11 @@ typedef struct S5M2SensorBank {
 typedef struct S5M2SensorWrite {
     MemoryRegion mmio;
     uint32_t regs[8][S5M2_SEN_PWCH_STRIDE / sizeof(uint32_t)];
+    MemoryRegion region_mmio[4];
+    uint32_t region[4][0x80 / 4];
+    qemu_irq irq;
+    uint8_t *frame;
+    uint8_t raw_armed;
 } S5M2SensorWrite;
 
 #define S5M2_RSZ_CHANNEL_STRIDE 0x100
@@ -1668,7 +1797,64 @@ typedef struct S5M2RszBank {
 
 /* TDNR and LTM expose two individually readable pipes and a broadcast port. */
 #define S5M2_ISP_PIPES 2
-#define S5M2_ISP_MAX_TRIGGERS 34
+#define S5M2_ISP_MAX_TRIGGERS 37
+#define S5M2_SRO_PG_BASE 0x100
+#define S5M2_SRO_AKICK_BASE 0x7800
+#define S5M2_SRO_AKICK_TRIGGER (S5M2_SRO_AKICK_BASE + 0x04)
+#define S5M2_SRO_AKICK_INT_ENABLE (S5M2_SRO_AKICK_BASE + 0x10)
+#define S5M2_SRO_AKICK_INT_FLAG (S5M2_SRO_AKICK_BASE + 0x14)
+#define S5M2_SRO_AKICK_LINES (S5M2_SRO_AKICK_BASE + 0x404)
+#define S5M2_SRO_AKICK_START BIT(0)
+#define S5M2_SRO_AKICK_END BIT(5)
+#define S5M2_SRO_P2M_BASE 0x3c00
+#define S5M2_SRO_PWCH_BASE 0x3e00
+#define S5M2_SRO_PWCH_STRIDE 0x100
+#define S5M2_SRO_M2P_BASE 0x4000
+#define S5M2_SRO_PRCH_BASE 0x4800
+#define S5M2_SRO_PRCH_STRIDE 0x100
+#define S5M2_SRO_RAW_CHANNELS 2
+#define S5M2_SRO_TOP_INT_ENABLE 0x2c
+#define S5M2_SRO_TOP_INT_FLAG 0x30
+#define S5M2_SRO_TOP_VDF0 BIT(0)
+#define S5M2_SRO_TOP_VDF1 BIT(4)
+#define S5M2_SRO_PWCH_INT_ENABLE 0x1c
+#define S5M2_SRO_PWCH_INT_FLAG 0x20
+#define S5M2_SRO_PRCH_INT_ENABLE 0x10
+#define S5M2_SRO_PRCH_INT_FLAG 0x14
+#define S5M2_SRO_PRCH_DONE BIT(0)
+#define S5M2_SRO_PWCH_DONE BIT(0)
+#define S5M2_SRO_OUTPUT_LINES 0x7d4
+
+typedef struct S5M2SroRawWindow {
+    const char *output_env;
+    unsigned read_x;
+    unsigned read_width;
+    unsigned write_x;
+    unsigned write_width;
+} S5M2SroRawWindow;
+
+static const S5M2SroRawWindow s5m2_sro_windows[] = {
+    { "S5M2_SRO_RAW_OUTPUT",         0,     0xc3c, 0x08, 0xbf8 },
+    { "S5M2_SRO_RAW_OUTPUT_WINDOW2", 0xbc4, 0xbc4, 0x3c, 0xb80 },
+};
+
+typedef struct S5M2SroRegisters {
+    uint32_t top[0x64 / 4];
+    uint32_t pg[0x1c / 4];
+    uint32_t akick[0x418 / 4];
+    uint32_t p2m[S5M2_SRO_RAW_CHANNELS][0x7c / 4];
+    uint32_t pwch[S5M2_SRO_RAW_CHANNELS][0x84 / 4];
+    uint32_t prch[S5M2_SRO_RAW_CHANNELS][0x90 / 4];
+    GBytes *raw[S5M2_SRO_RAW_CHANNELS];
+    unsigned raw_read_x[S5M2_SRO_RAW_CHANNELS];
+    unsigned raw_read_width[S5M2_SRO_RAW_CHANNELS];
+    uint64_t direct_read_address[S5M2_SRO_RAW_CHANNELS];
+    uint64_t output_addresses[ARRAY_SIZE(s5m2_sro_windows)][S5M2_SRO_RAW_CHANNELS];
+    bool written;
+    bool direct_scan_done;
+} S5M2SroRegisters;
+
+#define SRO_AKICK_REG(sro, offset) ((sro)->akick[((offset) - S5M2_SRO_AKICK_BASE) / 4])
 
 typedef struct S5M2IspTriggers {
     MemoryRegion mmio;
@@ -1677,7 +1863,113 @@ typedef struct S5M2IspTriggers {
     const unsigned *offsets;
     size_t count;
     bool running[S5M2_ISP_PIPES][S5M2_ISP_MAX_TRIGGERS];
+    struct S5M2MachineState *sro_machine;
 } S5M2IspTriggers;
+
+#define S5M2_R2Y_F_CONTROL 0x0000
+#define S5M2_R2Y_F_INT_FLAG 0x000c
+#define S5M2_R2Y_AKICK_TRIGGER 0x8004
+#define S5M2_R2Y_AKICK_INT_FLAG 0x8014
+#define S5M2_R2Y_YY_INT_ENABLE 0x9040
+#define S5M2_R2Y_YY_INT_FLAG 0x9044
+#define S5M2_R2Y_YY_WRITE_END BIT(5)
+#define S5M2_R2Y_READ_TRIGGER 0x9100
+#define S5M2_R2Y_WRITE_TRIGGER 0x9200
+#define S5M2_R2Y_YY_INT_FLAG2 0x9314
+
+typedef struct S5M2R2yFrame {
+    uint64_t offset[2];
+    unsigned pitch, width, height;
+} S5M2R2yFrame;
+
+typedef struct S5M2R2y {
+    MemoryRegion mmio;
+    struct S5M2MachineState *machine;
+    unsigned pipe;
+    S5M2R2yFrame output;
+    uint32_t regs[0x9400 / 4];
+} S5M2R2y;
+
+#define S5M2_CNR_CHANNELS 4
+#define S5M2_CNR_STRIDE 0x1000
+#define S5M2_CNR_TRIGGER 0x008
+#define S5M2_CNR_INT_ENABLE 0x00c
+#define S5M2_CNR_INT_FLAG 0x010
+#define S5M2_CNR_DONE BIT(0)
+#define S5M2_CNR_OVERLAP 32
+
+typedef struct S5M2Cnr {
+    MemoryRegion mmio;
+    struct S5M2MachineState *machine;
+    uint32_t regs[0x9000 / 4];
+} S5M2Cnr;
+
+typedef struct S5M2Stu {
+    MemoryRegion mmio;
+    struct S5M2MachineState *machine;
+    const char *grid_dir;
+    uint32_t regs[0x1000 / 4];
+} S5M2Stu;
+
+enum {
+    STU_DDR_HIGH = 0x098,
+    STU_TRANSFER = 0x300,
+    STU_LENGTH = 0x310,
+    STU_DDR_LOW = 0x314,
+    STU_RESET = 0x600,
+    LDCHA_RUN = 0x800,
+    LDCHA_FORMAT = 0x804,
+    LDCHA_WIDTH = 0x914,
+    LDCHA_HEIGHT = 0x918,
+    LDCHA_INTID = 0x17c,
+};
+
+typedef struct S5M2IpuRegisters {
+    MemoryRegion mmio;
+    struct S5M2Ipu *ipu;
+    uint32_t *regs;
+    unsigned size;
+    unsigned version_offset;
+    uint32_t version;
+    unsigned reset_offset;
+} S5M2IpuRegisters;
+
+typedef struct S5M2Ipu {
+    struct S5M2MachineState *machine;
+    S5M2IpuRegisters wrapper;
+    S5M2IpuRegisters core[4];
+    uint32_t busy;
+    bool identity;
+} S5M2Ipu;
+
+#define S5M2_LTM_STRIDE 0x2000
+#define S5M2_LTM_AKICK_TRIGGER 0x008
+#define S5M2_LTM_MAP_TRIGGER 0x408
+#define S5M2_LTM_MAIN_TRIGGER 0x808
+#define S5M2_LTM_INT_ENABLE 0x818
+#define S5M2_LTM_INT_FLAG 0x81c
+#define S5M2_LTM_FINFL BIT(0)
+#define S5M2_LTM_STILL_BASE 0x5f95c4000ULL
+#define S5M2_LTM_STILL_PITCH 0x3200
+#define S5M2_LTM_STILL_ROWS 4008
+#define S5M2_LTM_STILL_PLANE (S5M2_LTM_STILL_PITCH * S5M2_LTM_STILL_ROWS)
+
+typedef struct S5M2LtmWindow {
+    uint64_t source;
+    unsigned x;
+    unsigned width;
+    bool finished;
+} S5M2LtmWindow;
+
+typedef struct S5M2Ltm {
+    MemoryRegion mmio;
+    MemoryRegion still_ram;
+    struct S5M2MachineState *machine;
+    uint8_t *frame;
+    unsigned still_row_end;
+    S5M2LtmWindow window[S5M2_ISP_PIPES];
+    uint32_t regs[S5M2_ISP_PIPES][0x1000 / 4];
+} S5M2Ltm;
 
 #define S5M2_TDNR_STRIDE 0x1000
 #define S5M2_TDNR_TRIGGER 0x004
@@ -1685,17 +1977,22 @@ typedef struct S5M2IspTriggers {
 #define S5M2_TDNR_INT_STATUS 0x010
 #define S5M2_TDNR_AUTO_TRIGGER 0x804
 #define S5M2_TDNR_DONE BIT(0)
+#define S5M2_TDNR_STILL_BASE 0x5ea705000ULL
+#define S5M2_TDNR_STILL_MODE 0x122
 
 static const struct {
     const char *name;
-    unsigned width, height, ddr_pitch;
+    unsigned width, height, pitch;
+    uint32_t mode;
 } s5m2_tdnr_formats[] = {
-    { "3004x1688-p2304.imcomp", 3004, 1688, 2304 },
-    { "1284x860-p1280.imcomp", 1284, 860, 1280 },
-    { "1284x724-p1280.imcomp", 1284, 724, 1280 },
+    { "3004x1688-p2304.imcomp", 3004, 1688, 2304, 0x111 },
+    { "1284x860-p1280.imcomp", 1284, 860, 1280, 0x111 },
+    { "1284x724-p1280.imcomp", 1284, 724, 1280, 0x111 },
+    { "2008x1344-p3584.yc", 2008, 1344, 3584, S5M2_TDNR_STILL_MODE },
 };
 
 typedef struct S5M2TdnrWrite {
+    MemoryRegion *ram;
     const uint8_t *data;
     size_t plane_size;
     hwaddr offset[2];
@@ -1703,7 +2000,9 @@ typedef struct S5M2TdnrWrite {
 
 typedef struct S5M2Tdnr {
     MemoryRegion mmio;
+    MemoryRegion still_ram;
     MemoryRegion *ram;
+    bool preview_supplied;
     uint8_t *frames[ARRAY_SIZE(s5m2_tdnr_formats)];
     qemu_irq irq[S5M2_ISP_PIPES];
     /* The firmware can prepare a second request while the first is running. */
@@ -1720,18 +2019,24 @@ typedef struct S5M2ZoomWritePorts {
 
 #define S5M2_BR_BUFFERS 20
 #define S5M2_BR_STRIDE 0x400
+#define S5M2_BR_DESCRIPTOR_OFFSET 0x200
+#define S5M2_BR_DESCRIPTOR_SIZE 0x80
 
 typedef struct S5M2BufferReader {
-    MemoryRegion mmio;
+    MemoryRegion mmio[S5M2_BR_BUFFERS];
     uint32_t regs[S5M2_BR_BUFFERS][4];
 } S5M2BufferReader;
+
+typedef struct S5M2SroBufferDescriptors {
+    MemoryRegion mmio[S5M2_BR_BUFFERS];
+    uint32_t regs[S5M2_BR_BUFFERS][S5M2_BR_DESCRIPTOR_SIZE / 4];
+} S5M2SroBufferDescriptors;
 
 typedef struct S5M2ReloadTimer {
     MemoryRegion mmio;
     QEMUTimer event;
     qemu_irq irq;
     unsigned intid;
-    unsigned frequency;
     uint32_t control;
     uint32_t stopped_count;
     uint32_t reload[2];
@@ -1798,9 +2103,18 @@ typedef struct S5M2Csio {
     uint8_t rx_count;
 } S5M2Csio;
 
+typedef struct S5M2BisRing {
+    uint8_t slots[S5M2_BIS_SLOTS][8];
+    uint32_t producer, consumer;
+} S5M2BisRing;
+
 typedef struct S5M2Bis {
     MemoryRegion data, mailbox;
     uint8_t regs[0x30];
+    MemoryRegion queue_mmio;
+    S5M2BisRing rings[2];
+    uint16_t servo_state;
+    bool online;
 } S5M2Bis;
 
 typedef struct S5M2BisSpi {
@@ -1815,17 +2129,256 @@ typedef struct S5M2BisSpi {
     bool rx_ready;
 } S5M2BisSpi;
 
+/*
+ * The stock Loader1 prepares a request and polls this block at EL3.
+ * The reset inputs, device identity and physical latency still need
+ * cold-boot evidence. Keep the inferred register contract opt-in.
+ */
+#define S5M2_LOADER1_CONTROL_BASE    0x0DFFF000ULL
+#define S5M2_LOADER1_CONTROL_SIZE    0xA0
+#define S5M2_LOADER1_COMMAND         0x00
+#define S5M2_LOADER1_STATUS          0x0C
+#define S5M2_LOADER1_ACK             0x10
+#define S5M2_LOADER1_STATUS_BITS     0x30
+#define S5M2_PMU_POWERED             0x18
+#define S5M2_PMU_POWER_UP            0x20
+#define S5M2_PMU_POWER_DOWN          0x40
+
+typedef struct S5M2Loader1Control {
+    MemoryRegion mmio;
+    QEMUTimer completion;
+    uint32_t registers[S5M2_LOADER1_CONTROL_SIZE / sizeof(uint32_t)];
+    uint32_t pending;
+    uint32_t next_powered;
+} S5M2Loader1Control;
+
+static void s5m2_loader1_control_reset(void *opaque)
+{
+    S5M2Loader1Control *control = opaque;
+
+    timer_del(&control->completion);
+    memset(control->registers, 0, sizeof(control->registers));
+    control->pending = 0;
+    control->next_powered = 0;
+}
+
+static void s5m2_loader1_control_complete(void *opaque)
+{
+    S5M2Loader1Control *control = opaque;
+
+    control->registers[S5M2_PMU_POWERED / 4] = control->next_powered;
+    control->registers[S5M2_LOADER1_STATUS / 4] |= control->pending;
+    info_report("s5m2: Loader1 control completion %#x", control->pending);
+    control->pending = 0;
+}
+
+static uint64_t s5m2_loader1_control_read(void *opaque, hwaddr off,
+                                        unsigned size)
+{
+    S5M2Loader1Control *control = opaque;
+
+    return control->registers[off / 4];
+}
+
+static void s5m2_loader1_control_write(void *opaque, hwaddr off, uint64_t value,
+                                      unsigned size)
+{
+    S5M2Loader1Control *control = opaque;
+
+    switch (off) {
+    case S5M2_LOADER1_ACK:
+        control->registers[S5M2_LOADER1_STATUS / 4] &=
+            ~(value & S5M2_LOADER1_STATUS_BITS);
+        break;
+    case S5M2_LOADER1_STATUS:
+    case S5M2_PMU_POWERED:
+        break;
+    case S5M2_LOADER1_COMMAND:
+        if ((value & ~3ULL) == 0xAA00 && (value & 3)) {
+            if (value & BIT(0)) {
+                control->next_powered |= control->registers[S5M2_PMU_POWER_UP / 4];
+            }
+            if (value & BIT(1)) {
+                control->next_powered &= ~control->registers[S5M2_PMU_POWER_DOWN / 4];
+            }
+            control->pending |= (value & 3) << 4;
+            timer_mod_ns(&control->completion,
+                         qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 1000);
+        }
+        break;
+    default:
+        control->registers[off / 4] = value;
+        break;
+    }
+}
+
+static const MemoryRegionOps s5m2_loader1_control_ops = {
+    .read = s5m2_loader1_control_read,
+    .write = s5m2_loader1_control_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = {
+        .min_access_size = 4,
+        .max_access_size = 4,
+    },
+};
+
+static void s5m2_create_loader1_control(S5M2Loader1Control *control,
+                                        Object *owner, MemoryRegion *sysmem)
+{
+    timer_init_ns(&control->completion, QEMU_CLOCK_VIRTUAL,
+                  s5m2_loader1_control_complete, control);
+    qemu_register_reset(s5m2_loader1_control_reset, control);
+    memory_region_init_io(&control->mmio, owner, &s5m2_loader1_control_ops,
+                          control, "s5m2.loader1-control",
+                          S5M2_LOADER1_CONTROL_SIZE);
+    memory_region_add_subregion_overlap(sysmem, S5M2_LOADER1_CONTROL_BASE,
+                                        &control->mmio, 100);
+}
+
+/* Loader1 writes these CCU update bits and waits for them to self-clear. */
+typedef struct S5M2ClockUpdate {
+    MemoryRegion mmio;
+    QEMUTimer update;
+    uint32_t value;
+    uint32_t mask;
+    hwaddr address;
+} S5M2ClockUpdate;
+
+/* CLKSEL9 field write enables are strobes and read back as zero. */
+static void s5m2_clksel9_reset(void *opaque)
+{
+    uint32_t *reg = opaque;
+
+    *reg = 0;
+}
+
+static uint64_t s5m2_clksel9_read(void *opaque, hwaddr off, unsigned size)
+{
+    return *(uint32_t *)opaque;
+}
+
+static void s5m2_clksel9_write(void *opaque, hwaddr off, uint64_t value,
+                               unsigned size)
+{
+    /* PLL clock source, oscillator divider, GPU2D, NETAU and GPU2D HANU. */
+    static const uint32_t fields[] = {
+        0xf0000000, 0x0f000000, 0x00e00000, 0x001c0000, 0x0000000f,
+    };
+    uint32_t *reg = opaque;
+    uint32_t next = value;
+
+    for (unsigned i = 0; i < ARRAY_SIZE(fields); i++) {
+        uint32_t field = fields[i];
+        uint32_t enable = BIT(31 - clz32(field));
+
+        next &= ~field;
+        next |= (value & enable ? value : *reg) & (field ^ enable);
+    }
+    *reg = next;
+}
+
+static const MemoryRegionOps s5m2_clksel9_ops = {
+    .read = s5m2_clksel9_read,
+    .write = s5m2_clksel9_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+static void s5m2_clock_update_complete(void *opaque)
+{
+    S5M2ClockUpdate *clock = opaque;
+
+    clock->value &= ~clock->mask;
+    info_report("s5m2: Loader1 clock update complete at %#" HWADDR_PRIx,
+                clock->address);
+}
+
+static void s5m2_clock_update_reset(void *opaque)
+{
+    S5M2ClockUpdate *clock = opaque;
+
+    timer_del(&clock->update);
+    clock->value = 0;
+}
+
+static uint64_t s5m2_clock_update_read(void *opaque, hwaddr off, unsigned size)
+{
+    S5M2ClockUpdate *clock = opaque;
+
+    return clock->value;
+}
+
+static void s5m2_clock_update_write(void *opaque, hwaddr off, uint64_t value,
+                                    unsigned size)
+{
+    S5M2ClockUpdate *clock = opaque;
+
+    clock->value = value;
+    if (value & clock->mask) {
+        timer_mod_ns(&clock->update,
+                     qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 1000);
+    }
+}
+
+static const MemoryRegionOps s5m2_clock_update_ops = {
+    .read = s5m2_clock_update_read,
+    .write = s5m2_clock_update_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = {
+        .min_access_size = 4,
+        .max_access_size = 4,
+    },
+};
+
+static void s5m2_create_clock_update(S5M2ClockUpdate *clock, Object *owner,
+                                     MemoryRegion *sysmem, hwaddr address,
+                                     uint32_t mask)
+{
+    clock->address = address;
+    clock->mask = mask;
+    timer_init_ns(&clock->update, QEMU_CLOCK_VIRTUAL,
+                  s5m2_clock_update_complete, clock);
+    qemu_register_reset(s5m2_clock_update_reset, clock);
+    memory_region_init_io(&clock->mmio, owner, &s5m2_clock_update_ops,
+                          clock, "s5m2.clock-update", 4);
+    memory_region_add_subregion_overlap(sysmem, address, &clock->mmio, 100);
+}
+
+#include "s5m2-loader1-ddr.h"
+#include "s5m2-loader1-dramc.h"
+#include "s5m2-loader1-cpu.h"
+#include "s5m2-sensor-rx.h"
+#include "s5m2-image-spi.h"
+#include "s5m2-shutter.h"
+#include "s5m2-statistics.h"
+
+typedef struct S5M2SdDmaWindow {
+    MemoryRegion mmio;
+    MemoryRegion ddr;
+    uint64_t bank_register;
+} S5M2SdDmaWindow;
+
 typedef struct S5M2MachineState {
     MachineState parent_obj;
     struct arm_boot_info boot;
+    QEMUTimer sd_boot_poll;
+    QEMUTimer *sd_rtos_start;
+    int rtos_delay_ms;
     GICv3State gic;
     MemoryRegion gic_redist[4];
     SDBus *sd_bus[2];
     MemoryRegion sd_dma[2];
-    MemoryRegion sd_dma_ddr[2];
+    S5M2SdDmaWindow sd_dma_window[2];
     MemoryRegion sd_dma_sram[2];
     MemoryRegion sd_mode_mmio[2];
     uint32_t sd_mode[2];
+    S5M2Loader1Control loader1_control;
+    S5M2ClockUpdate loader1_clock[3];
+    MemoryRegion clksel9_mmio;
+    uint32_t clksel9;
+    S5M2Loader1DDR loader1_ddr;
+    S5M2Loader1Dramc loader1_dramc;
+    S5M2Loader1CpuControl loader1_cpu;
     MemoryRegion unknown_mmio;
     MemoryRegion lowram;
     MemoryRegion rtos_payload;
@@ -1833,11 +2386,13 @@ typedef struct S5M2MachineState {
     MemoryRegion nand_layout;
     MemoryRegion nand_id;
     MemoryRegion nand_buffer;
+    MemoryRegion nand_dma_window;
     MemoryRegion nand_cmd;
     MemoryRegion lens_gpio;
     uint8_t *nand_raw;
     int nand_fd;
     bool nand_writeback;
+    bool nand_from_sd;
     Notifier nand_close;
     uint32_t nand_regs[S5M2_NAND_CMD_SIZE / sizeof(uint32_t)];
     uint32_t nand_status_ptr;
@@ -1860,25 +2415,40 @@ typedef struct S5M2MachineState {
         QEMUTimer vblank_timer;
         qemu_irq irq;
     } disp;
+    S5M2SensorRx sensor_rx;
+    S5M2ImageSpi image_spi;
+    S5M2Shutter shutter;
     S5M2SensorBank sensor_banks[8];
+    S5M2SsgCounter ssg_counter;
+    S5M2SensorP2M sensor_p2m;
     S5M2SensorWrite sensor_write;
-    S5M2SensorBank statistics;
-    S5M2RszBank rsz[3]; /* input, output, geometry cores */
+    S5M2Statistics statistics;
+    S5M2RszBank rsz[4]; /* input, output, geometry cores, blend */
     qemu_irq rsz_irq;
     S5M2Jpeg jpeg;
     MemoryRegion iefw_sram;
     S5M2ZoomWritePorts zoom_ports;
     S5M2Tdnr tdnr;
-    S5M2IspTriggers ltm;
+    S5M2Ltm ltm;
     S5M2IspTriggers b2r;
     S5M2IspTriggers b2b;
     S5M2IspTriggers sro;
+    S5M2SroRegisters sro_registers[S5M2_ISP_PIPES];
+    uint8_t *sro_output[ARRAY_SIZE(s5m2_sro_windows)];
+    S5M2R2y r2y[S5M2_ISP_PIPES];
+    S5M2Cnr cnr;
+    S5M2Stu stu;
+    S5M2Ipu ipu;
     S5M2IspTriggers sen_filters;
+    S5M2BufferReader buffer_reader0;
     S5M2BufferReader buffer_reader1;
+    S5M2BufferReader buffer_reader2;
+    S5M2SroBufferDescriptors sro_buffer_descriptors;
     S5M2BufferReader buffer_reader9;
     S5M2SensorTiming sensor_timing;
     S5M2ReloadTimer rtos_tick;
     S5M2ReloadTimer app_timer;
+    S5M2ReloadTimer imaging_timer[7];
     S5M2ReloadTimer peripheral_timer;
     S5M2ReloadTimer rtos_aux_timer;
     MemoryRegion gpu_host;
@@ -1904,11 +2474,16 @@ typedef struct S5M2MachineState {
     int fake_irq;
     QEMUTimer gic_timer;
     int gic_irq;
+    bool loader1_board;
     bool camera_key_inputs;
 } S5M2MachineState;
 
 static void s5m2_rtos_irq_group1(unsigned intid)
 {
+    /* Loader1 programs interrupt groups itself while executing at EL3. */
+    if (((S5M2MachineState *)qdev_get_machine())->loader1_board) {
+        return;
+    }
     hwaddr group = S5M2_GICD_BASE + 0x80 + (intid / 32) * 4;
     uint32_t bits = address_space_ldl_le(&address_space_memory, group,
                                          MEMTXATTRS_UNSPECIFIED, NULL);
@@ -1955,6 +2530,39 @@ static const MemoryRegionOps s5m2_sd_mode_ops = {
 #define S5M2_SMC_REG_UPDATE    0x8200c001
 #define S5M2_SD_DMA_REG_MASK   0xfffffffc0ULL
 
+static const hwaddr s5m2_sd_dma_bank_reg[] = { 0x140fc0d0, 0x140fc0f0 };
+
+static void s5m2_sd_dma_select(S5M2SdDmaWindow *window, uint64_t value)
+{
+    window->bank_register = value;
+    memory_region_set_alias_offset(&window->ddr, S5M2_LOWRAM_BASE +
+                                               (value & S5M2_SD_DMA_WINDOW_SIZE));
+}
+
+static uint64_t s5m2_sd_dma_read(void *opaque, hwaddr off, unsigned size)
+{
+    S5M2SdDmaWindow *window = opaque;
+
+    return window->bank_register >> (off * 8);
+}
+
+static void s5m2_sd_dma_write(void *opaque, hwaddr off, uint64_t value,
+                             unsigned size)
+{
+    S5M2SdDmaWindow *window = opaque;
+
+    s5m2_sd_dma_select(window, deposit64(window->bank_register, off * 8,
+                                         size * 8, value));
+}
+
+static const MemoryRegionOps s5m2_sd_dma_ops = {
+    .read = s5m2_sd_dma_read,
+    .write = s5m2_sd_dma_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 8 },
+    .impl = { .min_access_size = 4, .max_access_size = 8 },
+};
+
 static bool s5m2_sd_dma_smc(ARMCPU *cpu, void *opaque)
 {
     S5M2MachineState *s = opaque;
@@ -1969,14 +2577,11 @@ static bool s5m2_sd_dma_smc(ARMCPU *cpu, void *opaque)
     /* The firmware's SD driver encodes the low 31 bits in each ADMA
      * descriptor and selects the UHS-I controller's DDR bank through the
      * secure monitor. The two slots have distinct bank registers. */
-    switch (env->xregs[1]) {
-    case 0x140fc0d0:
+    if (env->xregs[1] == s5m2_sd_dma_bank_reg[0]) {
         slot = 0;
-        break;
-    case 0x140fc0f0:
+    } else if (env->xregs[1] == s5m2_sd_dma_bank_reg[1]) {
         slot = 1;
-        break;
-    default:
+    } else {
         return false;
     }
 
@@ -1988,15 +2593,14 @@ static bool s5m2_sd_dma_smc(ARMCPU *cpu, void *opaque)
         return true;
     }
 
-    memory_region_set_alias_offset(&s->sd_dma_ddr[slot],
-                                   S5M2_LOWRAM_BASE + bank);
+    s5m2_sd_dma_select(&s->sd_dma_window[slot], bank);
     env->xregs[0] = 0;
     return true;
 }
 
 static void s5m2_sd_dma_reset(void *opaque)
 {
-    memory_region_set_alias_offset(opaque, S5M2_LOWRAM_BASE);
+    s5m2_sd_dma_select(opaque, 0);
 }
 
 static void s5m2_create_sd_slots(S5M2MachineState *s, MemoryRegion *sysmem)
@@ -2008,6 +2612,7 @@ static void s5m2_create_sd_slots(S5M2MachineState *s, MemoryRegion *sysmem)
         DriveInfo *drive = drive_get_by_index(IF_SD, i);
         DeviceState *host, *card;
         SysBusDevice *sysbus;
+        S5M2SdDmaWindow *window = &s->sd_dma_window[i];
 
         if (!drive) {
             continue;
@@ -2022,12 +2627,16 @@ static void s5m2_create_sd_slots(S5M2MachineState *s, MemoryRegion *sysmem)
                                  S5M2_NAND_BUFFER_BASE, S5M2_NAND_BUFFER_SIZE);
         memory_region_add_subregion(&s->sd_dma[i], S5M2_NAND_BUFFER_BASE,
                                     &s->sd_dma_sram[i]);
-        memory_region_init_alias(&s->sd_dma_ddr[i], OBJECT(s),
+        memory_region_init_alias(&window->ddr, OBJECT(s),
                                  i ? "sd2-ddr" : "sd1-ddr", sysmem,
                                  S5M2_LOWRAM_BASE, S5M2_SD_DMA_WINDOW_SIZE);
         memory_region_add_subregion(&s->sd_dma[i], S5M2_SD_DMA_WINDOW_BUS,
-                                    &s->sd_dma_ddr[i]);
-        qemu_register_reset(s5m2_sd_dma_reset, &s->sd_dma_ddr[i]);
+                                    &window->ddr);
+        /* Original Loader1 uses a 64-bit read/modify/write at these registers. */
+        memory_region_init_io(&window->mmio, OBJECT(s), &s5m2_sd_dma_ops,
+                              window, "s5m2.sd-dma-bank", 8);
+        memory_region_add_subregion(sysmem, s5m2_sd_dma_bank_reg[i], &window->mmio);
+        qemu_register_reset(s5m2_sd_dma_reset, window);
         object_property_set_link(OBJECT(host), "dma", OBJECT(&s->sd_dma[i]),
                                  &error_abort);
         qdev_prop_set_uint8(host, "sd-spec-version", 3);
@@ -2055,9 +2664,10 @@ static void s5m2_nand_update_irq(S5M2MachineState *s)
 {
     bool complete = s->nand_thread_complete & s->nand_regs[0x154 / 4];
     bool controller = s->nand_intr & s->nand_intr_en & ~BIT(31);
+    bool error = s->nand_regs[0x128 / 4] & s->nand_regs[0x130 / 4];
 
     qemu_set_irq(s->nand_irq,
-                 (s->nand_intr_en & BIT(31)) && (complete || controller));
+                 (s->nand_intr_en & BIT(31)) && (complete || controller || error));
 }
 
 static uint64_t s5m2_nand_read(void *opaque, hwaddr off, unsigned size)
@@ -2135,7 +2745,9 @@ static bool s5m2_nand_transfer_pages(S5M2MachineState *s, uint32_t command,
     length = page_length * pages;
     if (destination >= S5M2_NAND_DMA_BASE) {
         /* The flash DMA master sees high DRAM through its 32-bit window. */
-        destination += S5M2_LOWRAM_BASE - S5M2_NAND_DMA_BASE;
+        uint64_t window = ldq_le_p(memory_region_get_ram_ptr(&s->nand_dma_window));
+        destination += S5M2_LOWRAM_BASE - S5M2_NAND_DMA_BASE +
+                       (window & 0x380000000ULL);
         if (destination >= S5M2_RAM_BASE) {
             ram = MACHINE(s)->ram;
             destination -= S5M2_RAM_BASE;
@@ -2145,6 +2757,11 @@ static bool s5m2_nand_transfer_pages(S5M2MachineState *s, uint32_t command,
         }
     } else if (destination >= S5M2_NAND_BUFFER_BASE) {
         destination -= S5M2_NAND_BUFFER_BASE;
+    } else if (destination >= 0x08200000 && destination + length <= 0x08220000 &&
+               memory_region_is_mapped(&s5m2_lodram1)) {
+        /* Loader1 reads training data directly into its on-chip SRAM. */
+        ram = &s5m2_lodram1;
+        destination -= S5M2_RTOS_LODRAM1;
     } else {
         return false;
     }
@@ -2222,6 +2839,10 @@ static void s5m2_nand_write(void *opaque, hwaddr off, uint64_t value,
     case 0x114:
         s->nand_intr_en = value;
         break;
+    case 0x128: /* Thread error interrupt status */
+    case 0x14c: /* V3.7 also acknowledges this thread event bank by writing ones. */
+        s->nand_regs[off / 4] &= ~(uint32_t)value;
+        break;
     case 0x138:
         s->nand_thread_complete &= ~(uint32_t)value;
         break;
@@ -2243,6 +2864,9 @@ static void s5m2_nand_write(void *opaque, hwaddr off, uint64_t value,
         case 0x40001000:
             ok = s5m2_nand_erase_block(s);
             break;
+        }
+        if (!ok) {
+            s->nand_regs[0x128 / 4] |= BIT(thread);
         }
         s->nand_thread[thread] = ok ? 0x8000 : 0xc000;
         s5m2_nand_trace(s, value);
@@ -2332,9 +2956,11 @@ static void s5m2_disp_vblank(void *opaque)
 
     if (events & ~regs[S5M2_DISP_IRQ_STATUS / 4]) {
         /* The RTOS LCD handler receives this interrupt on its primary core. */
-        address_space_stq_le(&address_space_memory,
-                             S5M2_GICD_BASE + 0x6000 + S5M2_LCD_INTID * 8,
-                             0, MEMTXATTRS_UNSPECIFIED, NULL);
+        if (!s->loader1_board) {
+            address_space_stq_le(&address_space_memory,
+                                 S5M2_GICD_BASE + 0x6000 + S5M2_LCD_INTID * 8,
+                                 0, MEMTXATTRS_UNSPECIFIED, NULL);
+        }
         s5m2_rtos_irq_group1(S5M2_LCD_INTID);
         regs[S5M2_DISP_IRQ_STATUS / 4] |= events;
     }
@@ -2725,6 +3351,82 @@ static uint64_t s5m2_bis_read(void *opaque, hwaddr offset, unsigned size)
     return size == 8 ? ldq_le_p(bis->regs + offset) : ldl_le_p(bis->regs + offset);
 }
 
+/* The APU and the RTOS exchange four little-endian halfwords per slot.
+ * Indices count publications across wraps. One slot remains free. */
+static void s5m2_bis_process(S5M2Bis *bis)
+{
+    S5M2BisRing *tx = &bis->rings[0], *rx = &bis->rings[1];
+    uint32_t count = ldl_le_p(&tx->producer), consumed = ldl_le_p(&tx->consumer);
+    uint32_t produced = ldl_le_p(&rx->producer);
+    uint32_t mask = S5M2_BIS_SLOTS - 1;
+
+    if (!bis->online || count - consumed > mask) {
+        return;
+    }
+    while (consumed != count) {
+        uint8_t *slot = tx->slots[consumed & mask];
+        uint16_t op = lduw_le_p(slot);
+
+        if (op == 0xa2) {
+            /* The stock driver follows a servo mode change with GET_STATUS. */
+            bis->servo_state = lduw_le_p(slot + 2) == 1 ? 3 : 0;
+        } else if (op == 0x21 || op == 0x22 || op == 0x23 || op == 0x26) {
+            uint8_t *reply = rx->slots[produced & mask];
+
+            if (((produced + 1) & mask) == (ldl_le_p(&rx->consumer) & mask)) {
+                break;
+            }
+            /* Idle diagnostics (21), servo status (22), raw gyro temperature
+             * (23) and gyro type (26). In the V3.7 type 0x200 calibration,
+             * a zero raw temperature represents 25 degrees Celsius. */
+            stq_le_p(reply, op);
+            if (op == 0x22) {
+                stw_le_p(reply + 2, bis->servo_state);
+            } else if (op == 0x26) {
+                stw_le_p(reply + 2, 0x200);
+            } else if (op == 0x23 && bis->servo_state) {
+                /* V3.7's shutter worker waits for the first APU output.
+                 * Advertise an available sample only after it is produced. */
+                uint8_t *data = memory_region_get_ram_ptr(&bis->data);
+
+                stw_le_p(data + S5M2_BIS_OUTPUT_HEADER, 1);
+                memory_region_set_dirty(&bis->data, S5M2_BIS_OUTPUT_HEADER, 2);
+            }
+            stl_le_p(&rx->producer, ++produced);
+        }
+        stl_le_p(&tx->consumer, ++consumed);
+    }
+}
+
+static uint64_t s5m2_bis_queue_read(void *opaque, hwaddr offset, unsigned size)
+{
+    S5M2Bis *bis = opaque;
+
+    return ldn_le_p((uint8_t *)bis->rings + offset, size);
+}
+
+static void s5m2_bis_queue_write(void *opaque, hwaddr offset, uint64_t value,
+                                 unsigned size)
+{
+    S5M2Bis *bis = opaque;
+    size_t publish = offsetof(S5M2BisRing, producer);
+    size_t release = sizeof(S5M2BisRing) + offsetof(S5M2BisRing, consumer);
+
+    stn_le_p((uint8_t *)bis->rings + offset, size, value);
+    if ((offset <= publish && offset + size >= publish + 4) ||
+        (offset <= release && offset + size >= release + 4)) {
+        s5m2_bis_process(bis);
+    }
+}
+
+static const MemoryRegionOps s5m2_bis_queue_ops = {
+    .read = s5m2_bis_queue_read,
+    .write = s5m2_bis_queue_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 8 },
+    .impl = { .min_access_size = 1, .max_access_size = 8 },
+};
+
 static void s5m2_bis_write(void *opaque, hwaddr offset, uint64_t value,
                            unsigned size)
 {
@@ -2738,6 +3440,8 @@ static void s5m2_bis_write(void *opaque, hwaddr offset, uint64_t value,
     if (offset == 4 && (value & 1)) {
         /* Once configuration is submitted, the mailbox carries a pointer. */
         stq_le_p(bis->regs + 8, S5M2_BIS_DATA_BASE + S5M2_BIS_REPLY);
+        bis->online = true;
+        s5m2_bis_process(bis);
     }
 }
 
@@ -2748,6 +3452,20 @@ static const MemoryRegionOps s5m2_bis_ops = {
     .valid = { .min_access_size = 4, .max_access_size = 8 },
     .impl = { .min_access_size = 4, .max_access_size = 8 },
 };
+
+static void s5m2_bis_reset(void *opaque)
+{
+    S5M2Bis *bis = opaque;
+
+    memset(bis->regs, 0, sizeof(bis->regs));
+    memset(bis->rings, 0, sizeof(bis->rings));
+    bis->online = false;
+    bis->servo_state = 0;
+    stw_le_p((uint8_t *)memory_region_get_ram_ptr(&bis->data) + S5M2_BIS_OUTPUT_HEADER, 0);
+    stl_le_p(bis->regs, 1);
+    stl_le_p(bis->regs + 0xc, S5M2_BIS_CONFIG / 2);
+    stl_le_p(bis->regs + 0x10, S5M2_BIS_WORK / 2);
+}
 
 static void s5m2_create_bis(S5M2MachineState *s, MemoryRegion *sysmem)
 {
@@ -2771,12 +3489,15 @@ static void s5m2_create_bis(S5M2MachineState *s, MemoryRegion *sysmem)
         stl_le_p(data + S5M2_BIS_WORK + 0x27b0, 0x3456);
         stl_le_p(data + S5M2_BIS_WORK + 0x297c, 0x7890);
         stl_le_p(data + S5M2_BIS_WORK + 0x6964, 0x5678);
+        QEMU_BUILD_BUG_ON(sizeof(S5M2BisRing) != 0x208);
+        memory_region_init_io(&bis->queue_mmio, OBJECT(s), &s5m2_bis_queue_ops,
+                              bis, "s5m2.bis-queues", sizeof(bis->rings));
+        memory_region_add_subregion_overlap(&bis->data, S5M2_BIS_COMMANDS,
+                                            &bis->queue_mmio, 1);
     }
     memory_region_add_subregion(sysmem, S5M2_BIS_DATA_BASE, &bis->data);
 
-    stl_le_p(bis->regs, 1);
-    stl_le_p(bis->regs + 0xc, S5M2_BIS_CONFIG / 2);
-    stl_le_p(bis->regs + 0x10, S5M2_BIS_WORK / 2);
+    qemu_register_reset(s5m2_bis_reset, bis);
     memory_region_init_io(&bis->mailbox, OBJECT(s), &s5m2_bis_ops, bis,
                           "s5m2.bis-mailbox", sizeof(bis->regs));
     memory_region_add_subregion_overlap(sysmem, S5M2_BIS_DATA_BASE + S5M2_BIS_MAILBOX,
@@ -2934,8 +3655,12 @@ static void s5m2_close_nand(Notifier *notifier, void *opaque)
         qemu_msync(s->nand_raw, S5M2_NAND_RAW_SIZE, s->nand_fd) < 0) {
         error_report("s5m2: cannot flush raw NAND: %s", strerror(errno));
     }
-    munmap(s->nand_raw, S5M2_NAND_RAW_SIZE);
-    close(s->nand_fd);
+    if (s->nand_from_sd) {
+        g_free(s->nand_raw);
+    } else {
+        munmap(s->nand_raw, S5M2_NAND_RAW_SIZE);
+        close(s->nand_fd);
+    }
     s->nand_raw = NULL;
 }
 
@@ -2972,6 +3697,12 @@ static void s5m2_open_nand(S5M2MachineState *s, const char *path)
     qemu_add_exit_notifier(&s->nand_close);
 }
 
+static void s5m2_nand_reset_window(void *opaque)
+{
+    S5M2MachineState *s = opaque;
+    stq_le_p(memory_region_get_ram_ptr(&s->nand_dma_window), 0);
+}
+
 static void s5m2_create_nand_geometry(S5M2MachineState *s, MemoryRegion *sysmem)
 {
     uint8_t *layout;
@@ -2985,6 +3716,11 @@ static void s5m2_create_nand_geometry(S5M2MachineState *s, MemoryRegion *sysmem)
         if (raw_path) {
             s5m2_open_nand(s, raw_path);
         }
+        /* Loader1 selects the physical 2 GiB window for NAND DMA master 0x1d. */
+        memory_region_init_ram(&s->nand_dma_window, NULL, "s5m2.nand-dma-window",
+                               8, &error_fatal);
+        memory_region_add_subregion(sysmem, 0x140400b0, &s->nand_dma_window);
+        qemu_register_reset(s5m2_nand_reset_window, s);
         memory_region_init_io(&s->nand_cmd, OBJECT(s), &s5m2_nand_ops, s,
                               "s5m2.nand-cmd", S5M2_NAND_CMD_SIZE);
         memory_region_add_subregion(sysmem, S5M2_NAND_BASE, &s->nand_cmd);
@@ -3024,12 +3760,28 @@ static void s5m2_tick_update_irq(S5M2ReloadTimer *tick)
                             (tick->control & S5M2_TICK_UNDERFLOW));
 }
 
+/* The 54 MHz peripheral clock is divided by 2, 8 or 32.
+ * The fourth clock selection has no connected input on this model. */
+static unsigned s5m2_tick_frequency(uint32_t control)
+{
+    static const unsigned divisors[] = { 2, 8, 32 };
+    unsigned select = extract32(control, 10, 2);
+
+    return select < ARRAY_SIZE(divisors) ? 54000000U / divisors[select] : 0;
+}
+
 static void s5m2_tick_schedule(S5M2ReloadTimer *tick)
 {
-    uint64_t period = ((uint64_t)tick->reload[0] + 1) *
-                      NANOSECONDS_PER_SECOND / tick->frequency;
+    unsigned frequency = s5m2_tick_frequency(tick->control);
+    uint64_t cycles = (uint64_t)tick->reload[0] + 1;
 
-    timer_mod(&tick->event, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + period);
+    tick->stopped_count = tick->reload[0];
+    if (frequency) {
+        timer_mod(&tick->event, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  DIV_ROUND_UP(cycles * NANOSECONDS_PER_SECOND, frequency));
+    } else {
+        timer_del(&tick->event);
+    }
 }
 
 static void s5m2_tick_expired(void *opaque)
@@ -3055,7 +3807,8 @@ static uint32_t s5m2_tick_count(S5M2ReloadTimer *tick)
     }
     remaining = timer_expire_time_ns(&tick->event) -
                 qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-    return muldiv64(MAX(remaining, 0), tick->frequency, NANOSECONDS_PER_SECOND);
+    return remaining > 0 ? muldiv64(remaining - 1, s5m2_tick_frequency(tick->control),
+                                    NANOSECONDS_PER_SECOND) : 0;
 }
 
 static uint64_t s5m2_tick_read(void *opaque, hwaddr offset, unsigned size)
@@ -3079,12 +3832,13 @@ static void s5m2_tick_write(void *opaque, hwaddr offset, uint64_t value,
 
     if (offset == 0) {
         bool was_enabled = tick->control & S5M2_TICK_COUNT_EN;
+        uint32_t count = s5m2_tick_count(tick);
         uint32_t underflow = tick->control & value & S5M2_TICK_UNDERFLOW;
 
         tick->control = (value & ~(S5M2_TICK_TRIGGER | S5M2_TICK_UNDERFLOW)) |
                         underflow;
         if (!(tick->control & S5M2_TICK_COUNT_EN)) {
-            tick->stopped_count = s5m2_tick_count(tick);
+            tick->stopped_count = count;
             timer_del(&tick->event);
         } else if ((value & S5M2_TICK_TRIGGER) || !was_enabled) {
             if (tick->irq) {
@@ -3105,11 +3859,21 @@ static const MemoryRegionOps s5m2_tick_ops = {
     .valid = { .min_access_size = 4, .max_access_size = 4 },
 };
 
+static void s5m2_tick_reset(void *opaque)
+{
+    S5M2ReloadTimer *tick = opaque;
+
+    timer_del(&tick->event);
+    tick->control = 0;
+    tick->stopped_count = 0;
+    memset(tick->reload, 0, sizeof(tick->reload));
+    s5m2_tick_update_irq(tick);
+}
+
 static void s5m2_create_reload_timer(S5M2MachineState *s, MemoryRegion *sysmem,
                                      S5M2ReloadTimer *tick, hwaddr base,
-                                     const char *name, int spi, unsigned frequency)
+                                     const char *name, int spi)
 {
-    tick->frequency = frequency;
     if (spi >= 0) {
         tick->irq = qdev_get_gpio_in(DEVICE(&s->gic), spi);
         tick->intid = spi + S5M2_GIC_INTERNAL;
@@ -3117,6 +3881,7 @@ static void s5m2_create_reload_timer(S5M2MachineState *s, MemoryRegion *sysmem,
     timer_init_ns(&tick->event, QEMU_CLOCK_VIRTUAL, s5m2_tick_expired, tick);
     memory_region_init_io(&tick->mmio, OBJECT(s), &s5m2_tick_ops, tick, name, 0x10);
     memory_region_add_subregion(sysmem, base, &tick->mmio);
+    qemu_register_reset(s5m2_tick_reset, tick);
 }
 
 static void s5m2_gpu_update_irq(S5M2MachineState *s)
@@ -3774,8 +4539,8 @@ static void s5m2_sensor_update_irq(S5M2SensorTiming *timing)
     qemu_set_irq(timing->irq, active != 0);
 }
 
-/* The replay supplies one virtual sensor stream on input 0. V3.7 sets two
- * VMI comparisons on that input and acknowledges bits 0 and 4 on INTID 181. */
+/* V3.7 sets two VMI comparisons on sensor input 0 and acknowledges
+ * bits 0 and 4 on INTID 181. */
 static void s5m2_vmi_match(void *opaque)
 {
     S5M2VmiCompare *cmp = opaque;
@@ -3786,64 +4551,181 @@ static void s5m2_vmi_match(void *opaque)
     s5m2_sensor_update_irq(timing);
 }
 
+/* V3.7 uses the 96 MHz scan clock. In P/single it programs terminal
+ * line 3519 and 455 clocks per line, giving 60000/1001 frames per second. */
+static int64_t s5m2_scan_time_ns(uint64_t clocks)
+{
+    return muldiv64(clocks, NANOSECONDS_PER_SECOND, 96000000);
+}
+
+static int64_t s5m2_sensor_period_ns(const S5M2SensorBank *bank,
+                                    unsigned channel)
+{
+    const uint32_t *regs = &bank->regs[channel * bank->stride / 4];
+    uint64_t lines = (regs[S5M2_SG_VDOCYC / 4] & 0xffffff) + 1;
+    uint32_t columns = regs[S5M2_SG_HDOCYC / 4] & 0x3fff;
+
+    return columns ? s5m2_scan_time_ns(lines * columns) : S5M2_SG_PERIOD_NS;
+}
+
+static uint64_t s5m2_config_words_read(void *opaque, hwaddr off, unsigned size)
+{
+    const uint32_t *regs = opaque;
+
+    return regs[off / 4];
+}
+
+static void s5m2_config_words_write(void *opaque, hwaddr off, uint64_t val,
+                                    unsigned size)
+{
+    uint32_t *regs = opaque;
+
+    regs[off / 4] = val;
+}
+
+static const MemoryRegionOps s5m2_config_words_ops = {
+    .read = s5m2_config_words_read,
+    .write = s5m2_config_words_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 8 },
+    .impl = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+#include "s5m2-sen-raw.h"
+
+/* An active sensor link supplies line and frame timing even when no
+ * host TDNR buffer was provided. Pixel DMA is checked separately. */
+static bool s5m2_sensor_input_timing(S5M2MachineState *s)
+{
+    return s->tdnr.preview_supplied || s5m2_slvs0_receiving(&s->sensor_rx);
+}
+
 static void s5m2_vmi_schedule(S5M2VmiCompare *cmp, int64_t now)
 {
     S5M2SensorTiming *timing = cmp->timing;
     S5M2SensorBank *sg = &timing->machine->sensor_banks[0];
-    /* V3.7 programs the 2600 x 616 scan periods directly at 96 MHz. */
-    unsigned lines = sg->regs[S5M2_SG_VDOCYC / 4] & 0xffffff;
+    unsigned lines = (sg->regs[S5M2_SG_VDOCYC / 4] & 0xffffff) + 1;
     uint64_t columns = sg->regs[S5M2_SG_HDOCYC / 4] & 0x3fff;
     int64_t when;
 
     timer_del(&cmp->event);
-    if (!timing->machine->tdnr.ram || !(timing->running & 1) ||
+    if (!s5m2_sensor_input_timing(timing->machine) || !(timing->running & 1) ||
         !(timing->regs[S5M2_SEN_VD_ENABLE / 4] & cmp->flag) ||
         !cmp->configured || cmp->fired || timing->frame_start_ns < 0 ||
         cmp->line >= lines || cmp->column >= columns) {
         return;
     }
-    when = timing->frame_start_ns + (cmp->line * columns + cmp->column) *
-           S5M2_SG_PERIOD_NS / (lines * columns);
+    when = timing->frame_start_ns + s5m2_scan_time_ns(cmp->line * columns + cmp->column);
     if (when >= now) {
         timer_mod(&cmp->event, when);
     }
 }
 
-static void s5m2_sensor_update_timer(S5M2SensorTiming *timing)
+static void s5m2_sensor_link_changed(void *opaque)
 {
-    bool input = timing->machine->tdnr.ram && (timing->running & 1);
+    S5M2SensorTiming *timing = opaque;
 
-    if (!input && !(timing->running & timing->regs[S5M2_SGVHD_ENABLE / 4])) {
-        timer_del(&timing->frame);
-        timing->frame_start_ns = -1;
-    } else if (!timer_pending(&timing->frame)) {
-        timer_mod(&timing->frame, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-                  S5M2_SG_PERIOD_NS);
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    /* Link START can follow the SG edge, before this scan reaches VMI.
+     * Re-arm future compares against the current raster. Link STOP cancels
+     * pending compares without resetting the independent SG oscillator. */
+    for (unsigned i = 0; i < ARRAY_SIZE(timing->vmi); i++) {
+        s5m2_vmi_schedule(&timing->vmi[i], now);
     }
 }
 
-static void s5m2_tdnr_frame(S5M2Tdnr *tdnr);
+static void s5m2_tdnr_frame(S5M2Tdnr *tdnr, bool sensor_receiving);
 
-/* SG supplies vertical events at the sensor cadence. */
+static void s5m2_sg_edge(void *opaque)
+{
+    S5M2SgEdge *edge = opaque;
+    S5M2SensorTiming *timing = edge->timing;
+    uint32_t flag = BIT(8 * edge->channel);
+
+    if (timing->sg[edge->channel].select_falling == edge->falling &&
+        (timing->running & timing->regs[S5M2_SGVHD_ENABLE / 4] & flag)) {
+        timing->regs[S5M2_SGVHD_STATUS / 4] |= flag;
+        s5m2_sensor_update_irq(timing);
+    }
+}
+
+static void s5m2_sg_pulse(S5M2SensorTiming *timing, unsigned channel,
+                          int64_t origin)
+{
+    S5M2SensorBank *bank = &timing->machine->sensor_banks[0];
+    uint32_t *regs = &bank->regs[channel * bank->stride / 4];
+    S5M2SgSignal *sg = &timing->sg[channel];
+    uint64_t lines = (regs[S5M2_SG_VDOCYC / 4] & 0xffffff) + 1;
+    unsigned columns = regs[S5M2_SG_HDOCYC / 4] & 0x3fff;
+    uint64_t period = lines * columns;
+    uint64_t width = (regs[S5M2_SG_VDOW / 4] & 0x1ff) * columns;
+    uint64_t position = sg->delay_lines * columns;
+    bool first_falls = !!(regs[S5M2_SG_CTL1 / 4] & BIT(16)) ^ timing->invert_sg_test;
+
+    if (regs[S5M2_SG_CTL4 / 4] & BIT(8)) {
+        width = regs[S5M2_SG_VDOWCYC / 4] & 0x1ff;
+    }
+    if (!period || !width || width >= period) {
+        return;
+    }
+    for (unsigned i = 0; i < ARRAY_SIZE(sg->edges); i++) {
+        S5M2SgEdge *edge = &sg->edges[i];
+
+        edge->falling = i ? !first_falls : first_falls;
+        timer_mod(&edge->event,
+                  origin + s5m2_scan_time_ns(position % period));
+        position += width;
+    }
+}
+
+/* The firmware can restart SG0 while SG1 continues. VMI observes input 0. */
 static void s5m2_sensor_frame(void *opaque)
 {
-    S5M2MachineState *s = opaque;
-    S5M2SensorTiming *timing = &s->sensor_timing;
+    S5M2SgSignal *sg = opaque;
+    S5M2SensorTiming *timing = sg->timing;
+    S5M2MachineState *s = timing->machine;
+    unsigned channel = sg->channel;
+    S5M2SensorBank *bank = &s->sensor_banks[0];
+    const uint32_t *regs = &bank->regs[channel * bank->stride / 4];
+    uint32_t flag = BIT(8 * channel);
     uint32_t active = timing->running & timing->regs[S5M2_SGVHD_ENABLE / 4];
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    int64_t period = s5m2_sensor_period_ns(bank, channel);
+    int64_t origin = sg->next_frame_ns;
 
-    timing->regs[S5M2_SGVHD_STATUS / 4] |= active;
-    if (s->tdnr.ram && (timing->running & 1)) {
-        timing->frame_start_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    /* Keep the scan oscillator phase even when TCG services a timer late. */
+    if (now - origin >= period) {
+        origin += ((now - origin) / period) * period;
+    }
+    if (regs[S5M2_SG_HDOCYC / 4]) {
+        s5m2_sg_pulse(timing, channel, origin);
+    } else if (!s->tdnr.preview_supplied) {
+        timing->regs[S5M2_SGVHD_STATUS / 4] |= active & flag;
+    }
+    if (channel == 0) {
+        timing->frame_start_ns = origin;
         for (unsigned i = 0; i < ARRAY_SIZE(timing->vmi); i++) {
             timing->vmi[i].fired = false;
-            s5m2_vmi_schedule(&timing->vmi[i], timing->frame_start_ns);
+            s5m2_vmi_schedule(&timing->vmi[i], origin);
+        }
+        if (s5m2_slvs0_receiving(&s->sensor_rx)) {
+            s5m2_sen_raw_frame(s);
+        }
+        if (s->statistics.supplied[0] || s->statistics.supplied[1]) {
+            s5m2_stat_frame(&s->statistics);
         }
     }
-    if (s->tdnr.ram && ((timing->running & 1) || (active & S5M2_SG_VD_MASK))) {
-        s5m2_tdnr_frame(&s->tdnr);
+    /* Developer TDNR replay falls back to the first enabled auxiliary SG. */
+    if (s->tdnr.ram &&
+        (channel == 0 || (!(timing->running & 1) && active &&
+                          channel == ctz32(active) / 8))) {
+        s5m2_tdnr_frame(&s->tdnr, channel == 0 &&
+                         s5m2_slvs0_receiving(&s->sensor_rx));
     }
     s5m2_sensor_update_irq(timing);
-    s5m2_sensor_update_timer(timing);
+    sg->next_frame_ns = origin + period;
+    timer_mod(&sg->frame, sg->next_frame_ns);
 }
 
 static uint64_t s5m2_sensor_top_read(void *opaque, hwaddr offset, unsigned size)
@@ -3870,6 +4752,17 @@ static void s5m2_sensor_top_write(void *opaque, hwaddr offset, uint64_t value,
         break;
     }
     timing->regs[offset / 4] = value;
+    if (offset >= S5M2_SG_SET && offset < S5M2_SG_SET + 16 && (value & 1)) {
+        unsigned channel = (offset - S5M2_SG_SET) / 4;
+        unsigned shift = (channel % 2) * 16;
+        unsigned word = channel / 2;
+        S5M2SgSignal *sg = &timing->sg[channel];
+
+        sg->select_falling = extract32(timing->regs[S5M2_VHDSGCTL / 4 + word],
+                                       shift, 1);
+        sg->delay_lines = extract32(timing->regs[S5M2_SG_VADDR / 4 + word],
+                                    shift, 14);
+    }
     if (offset == S5M2_VMI0_SET || offset == S5M2_VMI0_SET + 4) {
         if (value & 1) {
             unsigned index = (offset - S5M2_VMI0_SET) / 4;
@@ -3893,7 +4786,6 @@ static void s5m2_sensor_top_write(void *opaque, hwaddr offset, uint64_t value,
     }
     if (offset == S5M2_SGVHD_ENABLE) {
         s5m2_sensor_update_irq(timing);
-        s5m2_sensor_update_timer(timing);
     }
 }
 
@@ -3910,8 +4802,16 @@ static void s5m2_sensor_reset(void *opaque)
     S5M2MachineState *s = opaque;
     S5M2SensorTiming *timing = &s->sensor_timing;
 
-    timer_del(&timing->frame);
     timing->frame_start_ns = -1;
+    for (unsigned i = 0; i < ARRAY_SIZE(timing->sg); i++) {
+        S5M2SgSignal *sg = &timing->sg[i];
+
+        sg->select_falling = false;
+        sg->delay_lines = 0;
+        timer_del(&sg->frame);
+        timer_del(&sg->edges[0].event);
+        timer_del(&sg->edges[1].event);
+    }
     for (unsigned i = 0; i < ARRAY_SIZE(timing->vmi); i++) {
         timer_del(&timing->vmi[i].event);
         timing->vmi[i].configured = false;
@@ -3920,7 +4820,6 @@ static void s5m2_sensor_reset(void *opaque)
     qemu_irq_lower(timing->irq);
     memset(timing->regs, 0, sizeof(timing->regs));
     memset(s->sensor_banks[0].regs, 0, sizeof(s->sensor_banks[0].regs));
-    memset(s->statistics.regs, 0, sizeof(s->statistics.regs));
     timing->running = 0;
 }
 
@@ -3932,6 +4831,79 @@ static uint32_t s5m2_ssg_trigger_state(uint32_t command)
     }
     /* With no sensor frames in flight, a stop completes immediately. */
     return (command & 3) == 1 ? 1 : 2;
+}
+
+static void s5m2_ssg_counter_set_irq(S5M2SsgCounter *counter)
+{
+    qemu_set_irq(counter->irq, (counter->status & counter->enable & 1) != 0);
+}
+
+static void s5m2_ssg_counter_expire(void *opaque)
+{
+    S5M2SsgCounter *counter = opaque;
+
+    counter->running = false;
+    counter->status |= 1;
+    s5m2_ssg_counter_set_irq(counter);
+}
+
+static void s5m2_ssg_counter_arm(S5M2SsgCounter *counter)
+{
+    uint64_t cycles = MAX(counter->limit, 1);
+    int64_t delay = DIV_ROUND_UP(cycles * NANOSECONDS_PER_SECOND,
+                                 S5M2_SSG_COUNTER_HZ);
+
+    counter->running = true;
+    timer_mod(&counter->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + delay);
+}
+
+static void s5m2_ssg_counter_reset(void *opaque)
+{
+    S5M2SsgCounter *counter = opaque;
+
+    timer_del(&counter->timer);
+    counter->limit = 0;
+    counter->enable = 0;
+    counter->status = 0;
+    counter->running = false;
+    s5m2_ssg_counter_set_irq(counter);
+}
+
+/* V3.7 writes a 27 MHz compare count to 0x0d156904. The general-counter
+ * ISR reads and acknowledges bit 0 at 0x0d156280 before calling the SG driver. */
+static bool s5m2_ssg_counter_write(S5M2SsgCounter *counter, hwaddr off,
+                                  uint32_t value)
+{
+    switch (off) {
+    case S5M2_SSG_COUNTER_ENABLE:
+        counter->enable = value;
+        s5m2_ssg_counter_set_irq(counter);
+        return true;
+    case S5M2_SSG_COUNTER_STATUS:
+        counter->status &= ~value;
+        s5m2_ssg_counter_set_irq(counter);
+        return true;
+    case S5M2_SSG_COUNTER_LIMIT:
+        counter->limit = value;
+        return true;
+    case S5M2_SSG_COUNTER_TRIGGER:
+        if (value & 1) {
+            if (!counter->running) {
+                s5m2_ssg_counter_arm(counter);
+            }
+        } else {
+            timer_del(&counter->timer);
+            counter->running = false;
+        }
+        return true;
+    case S5M2_SSG_COUNTER_CLEAR:
+        if ((value & 1) && counter->running) {
+            s5m2_ssg_counter_arm(counter);
+        }
+        return true;
+    default:
+        return false;
+    }
 }
 
 static uint64_t s5m2_ssg_read(void *opaque, hwaddr offset, unsigned size)
@@ -3953,18 +4925,29 @@ static void s5m2_ssg_write(void *opaque, hwaddr offset, uint64_t value,
 
     bank->regs[offset / sizeof(uint32_t)] = value;
     if (timing && offset % bank->stride == bank->trigger) {
-        uint32_t vd = BIT(8 * (offset / bank->stride));
+        unsigned channel = offset / bank->stride;
+        S5M2SgSignal *sg = &timing->sg[channel];
+        uint32_t vd = BIT(8 * channel);
 
-        timing->running &= ~vd;
         if ((value & 3) == 1) {
+            if (!(timing->running & vd)) {
+                sg->next_frame_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                                    s5m2_sensor_period_ns(bank, channel);
+                timer_mod(&sg->frame, sg->next_frame_ns);
+            }
             timing->running |= vd;
-        } else if (vd == 1) {
-            timing->frame_start_ns = -1;
-            for (unsigned i = 0; i < ARRAY_SIZE(timing->vmi); i++) {
-                timer_del(&timing->vmi[i].event);
+        } else {
+            timing->running &= ~vd;
+            timer_del(&sg->frame);
+            timer_del(&sg->edges[0].event);
+            timer_del(&sg->edges[1].event);
+            if (channel == 0) {
+                timing->frame_start_ns = -1;
+                for (unsigned i = 0; i < ARRAY_SIZE(timing->vmi); i++) {
+                    timer_del(&timing->vmi[i].event);
+                }
             }
         }
-        s5m2_sensor_update_timer(timing);
     }
 }
 
@@ -3973,31 +4956,6 @@ static const MemoryRegionOps s5m2_ssg_ops = {
     .write = s5m2_ssg_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
     .valid = { .min_access_size = 4, .max_access_size = 4 },
-};
-
-/* AE/AWB channels 0..3 and their six write channels share one MMIO page. */
-static uint64_t s5m2_stat_read(void *opaque, hwaddr off, unsigned size)
-{
-    if (off >= 0x400 && off < 0xa00) {
-        return 0;
-    }
-    return s5m2_ssg_read(opaque, off, size);
-}
-
-static void s5m2_stat_write(void *opaque, hwaddr off, uint64_t value,
-                            unsigned size)
-{
-    if (off < 0x400 || off >= 0xa00) {
-        s5m2_ssg_write(opaque, off, value, size);
-    }
-}
-
-static const MemoryRegionOps s5m2_stat_ops = {
-    .read = s5m2_stat_read,
-    .write = s5m2_stat_write,
-    .endianness = DEVICE_LITTLE_ENDIAN,
-    .valid = { .min_access_size = 4, .max_access_size = 8 },
-    .impl = { .min_access_size = 4, .max_access_size = 4 },
 };
 
 /* V3.7 checks all eight PWCH triggers before enabling sensor RAM. A start
@@ -4013,15 +4971,28 @@ static void s5m2_sensor_write_reg(void *opaque, hwaddr off,
                                   uint64_t value, unsigned size)
 {
     S5M2SensorWrite *s = opaque;
+    unsigned channel = off / S5M2_SEN_PWCH_STRIDE;
     unsigned reg = off % S5M2_SEN_PWCH_STRIDE;
-    uint32_t *dest = &s->regs[off / S5M2_SEN_PWCH_STRIDE][reg / 4];
+    uint32_t *dest = &s->regs[channel][reg / 4];
 
     if (reg == 0) {
-        *dest = (value & 3) == 1 ? 1 : 2;
+        bool start = (value & 3) == 1;
+
+        if (channel < ARRAY_SIZE(s5m2_raw_strips)) {
+            if (!start) {
+                s->raw_armed &= ~BIT(channel);
+            } else if (*dest != 1) {
+                s->raw_armed |= BIT(channel);
+            }
+        }
+        *dest = start ? 1 : 2;
     } else if (reg == S5M2_SEN_PWCH_IRQ) {
         *dest &= ~value;
     } else {
         *dest = value;
+    }
+    if (reg == 0x1c || reg == S5M2_SEN_PWCH_IRQ) {
+        s5m2_sen_pw_irq(s);
     }
 }
 
@@ -4038,6 +5009,9 @@ static void s5m2_sensor_write_reset(void *opaque)
     S5M2SensorWrite *s = opaque;
 
     memset(s->regs, 0, sizeof(s->regs));
+    memset(s->region, 0, sizeof(s->region));
+    s->raw_armed = 0;
+    qemu_set_irq(s->irq, 0);
     for (unsigned i = 0; i < ARRAY_SIZE(s->regs); i++) {
         s->regs[i][0] = 2;
     }
@@ -4050,18 +5024,8 @@ static void s5m2_create_sensor_write(S5M2MachineState *s, MemoryRegion *sysmem)
     memory_region_init_io(&writer->mmio, OBJECT(s), &s5m2_sensor_write_ops,
                           writer, "s5m2.sensor-pwch", sizeof(writer->regs));
     memory_region_add_subregion(sysmem, S5M2_SEN_PWCH_BASE, &writer->mmio);
+    s5m2_sen_raw_init(s, sysmem);
     qemu_register_reset(s5m2_sensor_write_reset, writer);
-}
-
-static void s5m2_create_stat(S5M2MachineState *s, MemoryRegion *sysmem)
-{
-    S5M2SensorBank *bank = &s->statistics;
-
-    /* CE_STAT_AEAWB_Set_Paen checks both trigger fields for stopped state 2. */
-    bank->stride = 0x100;
-    memory_region_init_io(&bank->mmio, OBJECT(s), &s5m2_stat_ops, bank,
-                          "s5m2.statistics", 0x1000);
-    memory_region_add_subregion(sysmem, 0x16026000, &bank->mmio);
 }
 
 enum {
@@ -4073,11 +5037,16 @@ enum {
     RSZ_INPUT_HEIGHT = 0x1c, RSZ_REDUCTION = 0x20,
     RSZ_TRIM_X = 0x24, RSZ_TRIM_Y = 0x28, RSZ_OUTPUT_WIDTH = 0x2c,
     RSZ_OUTPUT_HEIGHT = 0x30,
+    RSZ_BLEND_BANK = 3, RSZ_BLEND_STATUS = 0x04, RSZ_BLEND_TRIGGER = 0x08,
+    RSZ_BLEND_CTRL = 0x0c,
+    RSZ_BLEND_INT_ENABLE = 0x14, RSZ_BLEND_INT_FLAG = 0x18,
+    RSZ_BLEND_SOURCE = 0x24,
 };
 
 #define RSZ_REG(regs, off) ((regs)[(off) / 4])
-#define RSZ_INPUT_DONE BIT(8)
+#define RSZ_INPUT_DONE BIT(4)
 #define RSZ_OUTPUT_DONE BIT(0)
+#define RSZ_BLEND_DONE BIT(0)
 
 typedef struct S5M2RszPlane {
     uint8_t *data;
@@ -4093,7 +5062,9 @@ static uint32_t *s5m2_rsz_channel(S5M2RszBank *bank, unsigned channel)
 
 static void s5m2_rsz_irq(S5M2MachineState *s)
 {
-    uint32_t pending = 0;
+    uint32_t *blend = s->rsz[RSZ_BLEND_BANK].regs;
+    uint32_t pending = RSZ_REG(blend, RSZ_BLEND_INT_FLAG) &
+                       RSZ_REG(blend, RSZ_BLEND_INT_ENABLE);
 
     for (unsigned bank = 0; bank < 2; bank++) {
         for (unsigned i = 0; i < s->rsz[bank].channels; i++) {
@@ -4126,7 +5097,13 @@ static bool s5m2_rsz_plane(MemoryRegion *ram, uint32_t *regs, bool chroma,
     return true;
 }
 
-static bool s5m2_rsz_convert(S5M2MachineState *s, unsigned input, unsigned output)
+static unsigned s5m2_packed10_sample(const uint8_t *line, unsigned col)
+{
+    return ldl_le_p(line + (col / 3) * 4) >> ((col % 3) * 10) & 0x3ff;
+}
+
+static bool s5m2_rsz_convert(S5M2MachineState *s, unsigned input, unsigned output,
+                            bool packed)
 {
     uint32_t *in = s5m2_rsz_channel(&s->rsz[0], input);
     uint32_t *out = s5m2_rsz_channel(&s->rsz[1], output);
@@ -4135,29 +5112,53 @@ static bool s5m2_rsz_convert(S5M2MachineState *s, unsigned input, unsigned outpu
     const unsigned ow = RSZ_REG(core, RSZ_OUTPUT_WIDTH), oh = RSZ_REG(core, RSZ_OUTPUT_HEIGHT);
     const unsigned source_format = extract32(RSZ_REG(in, RSZ_CONTROL), 4, 3);
     const unsigned target_format = extract32(RSZ_REG(out, RSZ_CONTROL), 4, 3);
+    const unsigned dma_width = RSZ_REG(in, RSZ_PIC_WIDTH);
+    const unsigned dma_height = RSZ_REG(in, RSZ_PIC_HEIGHT);
+    const unsigned route = RSZ_REG(core, RSZ_CORE_INPUT) & 0x17;
+    const bool still_tile = input == 2 && route == (packed ? 0 : 0x10 | input);
     unsigned reduce = RSZ_REG(core, RSZ_REDUCTION);
     unsigned in_vsub = source_format == 0 ? 2 : 1;
     unsigned out_vsub = target_format == 0 ? 2 : 1;
     unsigned shift_x = RSZ_REG(core, RSZ_PHASE_X), shift_y = RSZ_REG(core, RSZ_PHASE_Y);
     unsigned step_x = RSZ_REG(core, RSZ_STEP_X), step_y = RSZ_REG(core, RSZ_STEP_Y);
+    unsigned src_width = iw, src_height = ih, src_row_bytes = iw;
     MemoryRegion *ram = MACHINE(s)->ram;
     S5M2RszPlane sy, sc, dy, dc;
     g_autofree uint8_t *luma = NULL;
     g_autofree uint8_t *chroma = NULL;
 
-    /* V3.7 playback uses linear 8-bit Y and interleaved CbCr. The core
-     * pitches have 14 fractional bits, after its power-of-two reduction. */
+    /* The core pitches have 14 fractional bits, after its power-of-two
+     * reduction. Both modes use separate Y and interleaved CbCr planes. */
     if (!iw || !ih || !ow || !oh || iw > 0x3fff || ih > 0x3fff ||
         ow > 0x3fff || oh > 0x3fff || ((iw | ow) & 1) ||
-        source_format > 1 || target_format > 1 || reduce > 1 ||
+        source_format > 1 || target_format > 1 || reduce > (still_tile ? 3 : 1) ||
         !step_x || !step_y || step_x > 0xffff || step_y > 0xffff ||
-        (RSZ_REG(core, RSZ_CORE_INPUT) & 7) != input + 1 ||
-        RSZ_REG(core, RSZ_TRIM_X) || RSZ_REG(core, RSZ_TRIM_Y) ||
-        RSZ_REG(in, RSZ_PIC_WIDTH) != iw || RSZ_REG(in, RSZ_PIC_HEIGHT) != ih) {
+        RSZ_REG(core, RSZ_TRIM_X) || RSZ_REG(core, RSZ_TRIM_Y)) {
         return false;
     }
-    if (!s5m2_rsz_plane(ram, in, false, iw, ih, &sy) ||
-        !s5m2_rsz_plane(ram, in, true, iw, DIV_ROUND_UP(ih, in_vsub), &sc) ||
+    step_x <<= reduce;
+    step_y <<= reduce;
+    if (still_tile) {
+        /* The still memory port selects its core in the input trigger.
+         * The DMA image is wider than the tile programmed in that core. */
+        if (dma_width < iw || dma_width > 0x3fff ||
+            dma_height < ih || dma_height > 0x3fff || (dma_width & 1) ||
+            extract32(RSZ_REG(out, RSZ_CONTROL), 8, 3) != 0) {
+            return false;
+        }
+        src_width = MIN(dma_width, 1 + ((uint64_t)(ow - 1) * step_x + shift_x) / 0x4000);
+        src_height = MIN(dma_height, 1 + ((uint64_t)(oh - 1) * step_y + shift_y) / 0x4000);
+        src_row_bytes = ROUND_UP(src_width, 2);
+        if (packed) {
+            src_row_bytes = DIV_ROUND_UP(src_row_bytes, 3) * 4;
+        }
+    } else if (packed || (route & 7) != input + 1 ||
+               dma_width != iw || dma_height != ih) {
+        return false;
+    }
+    if (!s5m2_rsz_plane(ram, in, false, src_row_bytes, src_height, &sy) ||
+        !s5m2_rsz_plane(ram, in, true, src_row_bytes,
+                        DIV_ROUND_UP(src_height, in_vsub), &sc) ||
         !s5m2_rsz_plane(ram, out, false, ow, oh, &dy) ||
         !s5m2_rsz_plane(ram, out, true, ow, DIV_ROUND_UP(oh, out_vsub), &dc)) {
         return false;
@@ -4171,10 +5172,8 @@ static bool s5m2_rsz_convert(S5M2MachineState *s, unsigned input, unsigned outpu
     }
     memcpy(luma, sy.data, sy.length);
     memcpy(chroma, sc.data, sc.length);
-    step_x <<= reduce;
-    step_y <<= reduce;
     for (unsigned y = 0; y < oh; y++) {
-        size_t source_y = MIN(ih - 1, ((uint64_t)y * step_y + shift_y) >> 14);
+        size_t source_y = MIN(src_height - 1, ((uint64_t)y * step_y + shift_y) >> 14);
         const uint8_t *src_y = luma + source_y * sy.pitch;
         uint8_t *dest_y = dy.data + (size_t)y * dy.pitch;
         const uint8_t *src_c = chroma + (source_y / in_vsub) * sc.pitch;
@@ -4182,10 +5181,19 @@ static bool s5m2_rsz_convert(S5M2MachineState *s, unsigned input, unsigned outpu
         bool copy_chroma = y % out_vsub == 0;
 
         for (unsigned x = 0; x < ow; x++) {
-            unsigned source_x = MIN(iw - 1, ((uint64_t)x * step_x + shift_x) >> 14);
-            dest_y[x] = src_y[source_x];
+            unsigned source_x = MIN(src_width - 1, ((uint64_t)x * step_x + shift_x) >> 14);
+
+            dest_y[x] = packed ? s5m2_packed10_sample(src_y, source_x) >> 2 :
+                                src_y[source_x];
             if (copy_chroma && !(x & 1)) {
-                memcpy(dest_c + x, src_c + (source_x & ~1u), 2);
+                unsigned pair = source_x & ~1u;
+
+                if (packed) {
+                    dest_c[x] = s5m2_packed10_sample(src_c, pair) >> 2;
+                    dest_c[x + 1] = s5m2_packed10_sample(src_c, pair + 1) >> 2;
+                } else {
+                    memcpy(dest_c + x, src_c + pair, 2);
+                }
             }
         }
     }
@@ -4199,15 +5207,17 @@ static void s5m2_rsz_start(S5M2RszBank *bank, unsigned input, uint32_t trigger)
     S5M2MachineState *s = bank->machine;
     unsigned mask = extract32(trigger, 8, 5);
     uint32_t *in = s5m2_rsz_channel(bank, input);
+    uint32_t *blend = s->rsz[RSZ_BLEND_BANK].regs;
     uint32_t *out;
     unsigned output;
+    bool packed = extract32(RSZ_REG(in, RSZ_CONTROL), 8, 3) == 2;
 
-    /* The memory-to-memory commands observed in playback select one core. */
+    /* The observed memory-to-memory commands select one core. */
     if (!is_power_of_2(mask)) {
         return;
     }
     output = ctz32(mask);
-    if (!s5m2_rsz_convert(s, input, output)) {
+    if (!s5m2_rsz_convert(s, input, output, packed)) {
         return;
     }
     out = s5m2_rsz_channel(&s->rsz[1], output);
@@ -4215,6 +5225,12 @@ static void s5m2_rsz_start(S5M2RszBank *bank, unsigned input, uint32_t trigger)
     RSZ_REG(out, S5M2_RSZ_INT_FLAG) |= RSZ_OUTPUT_DONE;
     RSZ_REG(in, S5M2_RSZ_TRIGGER) = (trigger & ~3u) | 2;
     RSZ_REG(out, S5M2_RSZ_TRIGGER) = (RSZ_REG(out, S5M2_RSZ_TRIGGER) & ~3u) | 2;
+    /* V3.7 arms the blend channel before requesting the still tile. */
+    if (input == 2 && output == 3 && RSZ_REG(blend, RSZ_BLEND_TRIGGER) == 1 &&
+        RSZ_REG(blend, RSZ_BLEND_CTRL) == 2 && RSZ_REG(blend, RSZ_BLEND_SOURCE) == 0) {
+        RSZ_REG(blend, RSZ_BLEND_TRIGGER) = 2;
+        RSZ_REG(blend, RSZ_BLEND_INT_FLAG) |= RSZ_BLEND_DONE;
+    }
     s5m2_rsz_irq(s);
 }
 
@@ -4227,6 +5243,9 @@ static uint64_t s5m2_rsz_read(void *opaque, hwaddr off, unsigned size)
         /* IM_RSZ_{In,Out}_Get_Trg recognizes state 2 as stopped. */
         return (value & ~3U) | ((value & 3) == 1 ? 1 : 2);
     }
+    if (bank->index == RSZ_BLEND_BANK && off == RSZ_BLEND_STATUS) {
+        return (RSZ_REG(bank->regs, RSZ_BLEND_TRIGGER) & 3) == 1 ? 1 : 2;
+    }
     return value;
 }
 
@@ -4238,13 +5257,20 @@ static void s5m2_rsz_write(void *opaque, hwaddr off, uint64_t value,
 
     unsigned offset = off % S5M2_RSZ_CHANNEL_STRIDE;
 
-    if (bank->index < 2 && offset == S5M2_RSZ_INT_FLAG) {
+    bool blend = bank->index == RSZ_BLEND_BANK;
+
+    if (blend && offset == RSZ_BLEND_STATUS) {
+        return;
+    }
+    if ((bank->index < 2 && offset == S5M2_RSZ_INT_FLAG) ||
+        (blend && offset == RSZ_BLEND_INT_FLAG)) {
         *reg &= ~value;
         s5m2_rsz_irq(bank->machine);
         return;
     }
     *reg = value;
-    if (bank->index < 2 && offset == RSZ_INT_ENABLE) {
+    if ((bank->index < 2 && offset == RSZ_INT_ENABLE) ||
+        (blend && offset == RSZ_BLEND_INT_ENABLE)) {
         s5m2_rsz_irq(bank->machine);
     }
     if (bank->index == 0 && offset == S5M2_RSZ_TRIGGER && (value & 3) == 1) {
@@ -4274,6 +5300,63 @@ static unsigned s5m2_isp_trigger_shift(const S5M2IspTriggers *block, unsigned re
     return block->layout == ISP_TRG_B2R && reg == 0x800 ? 8 : 0;
 }
 
+static uint32_t *s5m2_sro_register(S5M2SroRegisters *sro, unsigned offset)
+{
+    switch (offset) {
+    case 0x10 ... 0x1c:
+    case 0x28 ... S5M2_SRO_TOP_INT_FLAG:
+    case 0x4c:
+    case 0x50:
+    case 0x60:
+        return &sro->top[offset / 4];
+    case S5M2_SRO_PG_BASE + 0x04 ... S5M2_SRO_PG_BASE + 0x18:
+        return &sro->pg[(offset - S5M2_SRO_PG_BASE) / 4];
+    case S5M2_SRO_AKICK_TRIGGER ... S5M2_SRO_AKICK_INT_FLAG:
+    case S5M2_SRO_AKICK_BASE + 0xa0 ... S5M2_SRO_AKICK_BASE + 0xc8:
+    case S5M2_SRO_AKICK_BASE + 0x100 ... S5M2_SRO_AKICK_BASE + 0x2bc:
+    case S5M2_SRO_AKICK_BASE + 0x400 ... S5M2_SRO_AKICK_BASE + 0x414:
+        return &sro->akick[(offset - S5M2_SRO_AKICK_BASE) / 4];
+    }
+    if (offset >= S5M2_SRO_P2M_BASE && offset < S5M2_SRO_PWCH_BASE) {
+        unsigned channel_offset = offset - S5M2_SRO_P2M_BASE;
+        unsigned channel = channel_offset / S5M2_SRO_PWCH_STRIDE;
+        unsigned reg = channel_offset % S5M2_SRO_PWCH_STRIDE;
+
+        if (reg < sizeof(sro->p2m[channel])) {
+            return &sro->p2m[channel][reg / 4];
+        }
+        return NULL;
+    }
+    if (offset >= S5M2_SRO_PRCH_BASE &&
+        offset < S5M2_SRO_PRCH_BASE +
+                 S5M2_SRO_RAW_CHANNELS * S5M2_SRO_PRCH_STRIDE) {
+        unsigned channel_offset = offset - S5M2_SRO_PRCH_BASE;
+        unsigned channel = channel_offset / S5M2_SRO_PRCH_STRIDE;
+        unsigned reg = channel_offset % S5M2_SRO_PRCH_STRIDE;
+
+        if (reg < sizeof(sro->prch[channel])) {
+            return &sro->prch[channel][reg / 4];
+        }
+        return NULL;
+    }
+
+    unsigned channel_offset = offset - S5M2_SRO_PWCH_BASE;
+    unsigned channel = channel_offset / S5M2_SRO_PWCH_STRIDE;
+    unsigned reg = channel_offset % S5M2_SRO_PWCH_STRIDE;
+
+    if (channel >= ARRAY_SIZE(sro->pwch)) {
+        return NULL;
+    }
+    switch (reg) {
+    case 0x04 ... 0x0c:
+    case 0x14 ... S5M2_SRO_PWCH_INT_FLAG:
+    case 0x40 ... 0x80:
+        return &sro->pwch[channel][reg / 4];
+    default:
+        return NULL;
+    }
+}
+
 static uint64_t s5m2_isp_trigger_read(void *opaque, hwaddr off, unsigned size)
 {
     S5M2IspTriggers *block = opaque;
@@ -4287,8 +5370,322 @@ static uint64_t s5m2_isp_trigger_read(void *opaque, hwaddr off, unsigned size)
                        s5m2_isp_trigger_shift(block, reg);
             }
         }
+        if (block->sro_machine) {
+            S5M2SroRegisters *sro = &block->sro_machine->sro_registers[pipe];
+            uint32_t *value = s5m2_sro_register(sro, reg);
+
+            return value ? *value : 0;
+        }
     }
     return 0;
+}
+
+static void s5m2_sro_irq(S5M2MachineState *s, unsigned pipe)
+{
+    static const unsigned intids[] = { 187, 190 };
+    S5M2SroRegisters *sro = &s->sro_registers[pipe];
+    uint32_t pending = SRO_AKICK_REG(sro, S5M2_SRO_AKICK_INT_ENABLE) &
+                       SRO_AKICK_REG(sro, S5M2_SRO_AKICK_INT_FLAG);
+
+    for (unsigned channel = 0; channel < ARRAY_SIZE(sro->prch); channel++) {
+        const uint32_t *prch = sro->prch[channel];
+        const uint32_t *pwch = sro->pwch[channel];
+
+        pending |= prch[S5M2_SRO_PRCH_INT_ENABLE / 4] &
+                   prch[S5M2_SRO_PRCH_INT_FLAG / 4];
+        pending |= pwch[S5M2_SRO_PWCH_INT_ENABLE / 4] &
+                   pwch[S5M2_SRO_PWCH_INT_FLAG / 4];
+    }
+    s5m2_rtos_peripheral_irq(s, intids[pipe] - S5M2_GIC_INTERNAL, !!pending);
+}
+
+static void s5m2_sro_top_irq(S5M2MachineState *s, unsigned pipe)
+{
+    static const unsigned intids[] = { 188, 191 };
+    const uint32_t *top = s->sro_registers[pipe].top;
+    uint32_t pending = top[S5M2_SRO_TOP_INT_ENABLE / 4] &
+                       top[S5M2_SRO_TOP_INT_FLAG / 4] &
+                       (S5M2_SRO_TOP_VDF0 | S5M2_SRO_TOP_VDF1);
+
+    s5m2_rtos_peripheral_irq(s, intids[pipe] - S5M2_GIC_INTERNAL, !!pending);
+}
+
+static void s5m2_sro_end_scan(S5M2MachineState *s, unsigned pipe, bool frame_end)
+{
+    S5M2SroRegisters *sro = &s->sro_registers[pipe];
+
+    SRO_AKICK_REG(sro, S5M2_SRO_AKICK_INT_FLAG) |=
+        S5M2_SRO_AKICK_START | S5M2_SRO_AKICK_END;
+    s5m2_sro_irq(s, pipe);
+    if (frame_end) {
+        sro->top[S5M2_SRO_TOP_INT_FLAG / 4] |= S5M2_SRO_TOP_VDF0;
+        s5m2_sro_top_irq(s, pipe);
+    }
+}
+
+static bool s5m2_sro_direct_ready(const S5M2SroRegisters *sro, unsigned channel)
+{
+    const uint32_t *r = sro->prch[channel];
+    uint64_t address = sro->direct_read_address[channel];
+    uint32_t row_bytes = r[0x88 / 4];
+
+    return address && sro->raw[channel] && row_bytes && r[0x0c / 4] == 0x203 &&
+           s5m2_sen_u64(&r[0x40 / 4]) == address &&
+           r[0x80 / 4] == SEN_RAW_BUS_PITCH && r[0x84 / 4] == S5M2_SRO_OUTPUT_LINES &&
+           g_bytes_get_size(sro->raw[channel]) == (uint64_t)row_bytes * S5M2_SRO_OUTPUT_LINES;
+}
+
+static uint64_t s5m2_sro_direct_pair(const S5M2SroRegisters *sro)
+{
+    uint64_t first = sro->direct_read_address[0];
+
+    return s5m2_sro_direct_ready(sro, 0) && s5m2_sro_direct_ready(sro, 1) &&
+           sro->direct_read_address[1] == first + SEN_RAW_BUS_PITCH / 2 ? first : 0;
+}
+
+/* On the output-side scan, SRO feeds LTM from PRCH with no PWCH write. */
+static void s5m2_sro_finish_direct(S5M2MachineState *s, unsigned pipe)
+{
+    S5M2SroRegisters *sro = &s->sro_registers[pipe];
+
+    if (sro->direct_scan_done ||
+        (SRO_AKICK_REG(sro, S5M2_SRO_AKICK_TRIGGER) & 3) != 1 ||
+        SRO_AKICK_REG(sro, S5M2_SRO_AKICK_LINES) != S5M2_SRO_OUTPUT_LINES ||
+        !s5m2_sro_direct_pair(sro)) {
+        return;
+    }
+    sro->direct_scan_done = true;
+    s5m2_sro_end_scan(s, pipe, true);
+}
+
+static bool s5m2_sro_output_contains(const S5M2SroRegisters *sro, unsigned window,
+                                    unsigned channel, uint64_t address, uint32_t bytes)
+{
+    uint64_t start = sro->output_addresses[window][channel];
+    uint32_t width = s5m2_sro_windows[window].write_width * 4;
+
+    return start && address >= start && bytes <= width &&
+           address - start <= width - bytes;
+}
+
+/* PRCH can also read a window within the rows written by a preceding pass. */
+static bool s5m2_sro_read_output(S5M2SroRegisters *sro, unsigned channel,
+                                 const uint8_t *ddr, uint64_t address,
+                                 uint64_t capacity)
+{
+    const uint32_t *prch = sro->prch[channel];
+    uint32_t row_bytes = prch[0x88 / 4];
+    uint64_t span = (uint64_t)(S5M2_SRO_OUTPUT_LINES - 1) * SEN_RAW_BUS_PITCH +
+                    row_bytes;
+
+    if (prch[0x80 / 4] != SEN_RAW_BUS_PITCH || prch[0x84 / 4] != S5M2_SRO_OUTPUT_LINES ||
+        !row_bytes || address < S5M2_RAM_BASE || span > capacity ||
+        address - S5M2_RAM_BASE > capacity - span) {
+        return false;
+    }
+    for (unsigned i = 0; i < ARRAY_SIZE(s5m2_sro_windows); i++) {
+        if (s5m2_sro_output_contains(sro, i, channel, address, row_bytes)) {
+            const uint8_t *src = ddr + (address - S5M2_RAM_BASE);
+            size_t length = (size_t)row_bytes * S5M2_SRO_OUTPUT_LINES;
+            uint8_t *rows = g_malloc(length);
+
+            for (unsigned row = 0; row < S5M2_SRO_OUTPUT_LINES; row++) {
+                memcpy(rows + row * row_bytes, src + row * SEN_RAW_BUS_PITCH, row_bytes);
+            }
+            sro->raw[channel] = g_bytes_new_take(rows, length);
+            sro->raw_read_width[channel] = 0;
+            sro->direct_read_address[channel] = address;
+            return true;
+        }
+    }
+    return false;
+}
+
+static void s5m2_ltm_complete(S5M2MachineState *s, unsigned pipe);
+
+/* Encoded input uses the category 2 bus descriptor. The two views share one
+ * DDR allocation, so each captures the whole encoded frame for matching. */
+static void s5m2_sro_read_raw(S5M2MachineState *s, unsigned pipe, unsigned channel)
+{
+    S5M2SroRegisters *sro = &s->sro_registers[pipe];
+    const uint32_t *prch = sro->prch[channel];
+    MemoryRegion *ram = MACHINE(s)->ram;
+    uint64_t address = s5m2_sen_u64(&prch[0x40 / 4]);
+    uint32_t pitch = prch[0x80 / 4];
+    uint32_t lines = prch[0x84 / 4];
+    uint64_t bus_bytes = (uint64_t)pitch * lines;
+    uint64_t capacity = memory_region_size(ram);
+    const uint8_t *ddr = memory_region_get_ram_ptr(ram);
+
+    if (sro->raw[channel] &&
+        (!sro->direct_read_address[channel] || s5m2_sro_direct_ready(sro, channel))) {
+        return;
+    }
+    /* The driver can update a direct window and strobe START again. */
+    g_clear_pointer(&sro->raw[channel], g_bytes_unref);
+    sro->direct_read_address[channel] = 0;
+    if (prch[0x0c / 4] != 0x203 || !address || !pitch || !lines) {
+        return;
+    }
+    if (s5m2_sro_read_output(sro, channel, ddr, address, capacity)) {
+        sro->prch[channel][S5M2_SRO_PRCH_INT_FLAG / 4] |= S5M2_SRO_PRCH_DONE;
+        s5m2_sro_irq(s, pipe);
+        s5m2_ltm_complete(s, pipe);
+        s5m2_sro_finish_direct(s, pipe);
+        return;
+    }
+    for (unsigned slot = 0; slot < S5M2_BR_BUFFERS; slot++) {
+        const uint32_t *br = s->buffer_reader2.regs[slot];
+        const uint32_t *desc = s->sro_buffer_descriptors.regs[slot];
+        uint64_t bus = s5m2_sen_u64(&desc[0x10 / 4]);
+        uint64_t source = s5m2_sen_u64(&desc[0x20 / 4]);
+        uint32_t length = desc[0x28 / 4];
+        uint32_t ddr_pitch = desc[0x2c / 4];
+        uint32_t region_x = desc[0x4c / 4];
+        uint32_t width = extract32(desc[0x44 / 4], 0, 16);
+        uint32_t lane_x = channel * 0x17c0;
+        uint32_t lane_bytes = pitch / S5M2_SRO_RAW_CHANNELS;
+        uint64_t read_x = region_x - lane_x;
+
+        if (!(br[0] & 1) || br[2] != (0x2100 | channel) || br[3] != 1 ||
+            desc[0] != 0x2004 || region_x < lane_x || !width ||
+            (read_x + width) * 2 > lane_bytes || prch[0x88 / 4] != width * 2 ||
+            address < bus || address - bus != channel * lane_bytes + read_x * 2 ||
+            desc[0x18 / 4] != bus_bytes || desc[0x1c / 4] != pitch ||
+            desc[0x44 / 4] >> 16 != lines || !ddr_pitch ||
+            (uint64_t)ddr_pitch * lines != length || length > SEN_RAW_SIZE ||
+            length > capacity || source < S5M2_RAM_BASE ||
+            source - S5M2_RAM_BASE > capacity - length) {
+            continue;
+        }
+
+        sro->raw[channel] = g_bytes_new(ddr + (source - S5M2_RAM_BASE), length);
+        sro->raw_read_x[channel] = read_x;
+        sro->raw_read_width[channel] = width;
+        sro->prch[channel][S5M2_SRO_PRCH_INT_FLAG / 4] |= S5M2_SRO_PRCH_DONE;
+        s5m2_sro_irq(s, pipe);
+        return;
+    }
+}
+
+static void s5m2_sro_update_reader(S5M2IspTriggers *block, unsigned pipe,
+                                   unsigned reg, bool running)
+{
+    S5M2MachineState *s = block->sro_machine;
+    unsigned base = pipe * block->pipe_stride;
+    bool read_port = reg >= S5M2_SRO_PRCH_BASE;
+    unsigned port_base = read_port ? S5M2_SRO_PRCH_BASE : S5M2_SRO_M2P_BASE;
+
+    if (reg < port_base ||
+        reg >= port_base + S5M2_SRO_RAW_CHANNELS * S5M2_SRO_PRCH_STRIDE) {
+        return;
+    }
+    unsigned channel_offset = reg - port_base;
+    unsigned channel = channel_offset / S5M2_SRO_PRCH_STRIDE;
+
+    if (!running && read_port) {
+        g_clear_pointer(&s->sro_registers[pipe].raw[channel], g_bytes_unref);
+        s->sro_registers[pipe].direct_read_address[channel] = 0;
+    } else if (running &&
+               s5m2_isp_trigger_read(block, base + S5M2_SRO_PRCH_BASE +
+                                     channel_offset, 4) == 1 &&
+               s5m2_isp_trigger_read(block, base + S5M2_SRO_M2P_BASE +
+                                     channel_offset, 4) == 1) {
+        s5m2_sro_read_raw(s, pipe, channel);
+    }
+}
+
+/* Replay a paired frame at the pixel writer boundary. The test input stores
+ * cropped channel rows after RAW decoding and SRO processing. */
+static void s5m2_sro_write_raw(S5M2IspTriggers *block, unsigned pipe)
+{
+    S5M2MachineState *s = block->sro_machine;
+    S5M2SroRegisters *sro = &s->sro_registers[pipe];
+    MemoryRegion *ram = MACHINE(s)->ram;
+    uint64_t capacity = memory_region_size(ram);
+    uint64_t offsets[S5M2_SRO_RAW_CHANNELS];
+    unsigned base = pipe * block->pipe_stride;
+    const unsigned pitch = SEN_RAW_BUS_PITCH;
+    const S5M2SroRawWindow *window = NULL;
+    const uint8_t *src = NULL;
+    bool akick_running = (SRO_AKICK_REG(sro, S5M2_SRO_AKICK_TRIGGER) & 3) == 1;
+    uint32_t akick_lines = SRO_AKICK_REG(sro, S5M2_SRO_AKICK_LINES);
+
+    if (sro->written ||
+        (akick_lines && (!akick_running || akick_lines != SEN_RAW_LINES))) {
+        return;
+    }
+    for (unsigned i = 0; i < ARRAY_SIZE(s5m2_sro_windows); i++) {
+        const S5M2SroRawWindow *candidate = &s5m2_sro_windows[i];
+
+        if (s->sro_output[i] && sro->p2m[0][0x54 / 4] == candidate->write_x &&
+            sro->p2m[0][0x5c / 4] == candidate->write_width) {
+            window = candidate;
+            src = s->sro_output[i];
+            break;
+        }
+    }
+    if (!window) {
+        return;
+    }
+    const unsigned row_bytes = window->write_width * 4;
+    const uint64_t span = (uint64_t)(S5M2_SRO_OUTPUT_LINES - 1) * pitch + row_bytes;
+
+    for (unsigned channel = 0; channel < S5M2_SRO_RAW_CHANNELS; channel++) {
+        unsigned delta = channel * S5M2_SRO_PWCH_STRIDE;
+        const uint32_t *p2m = sro->p2m[channel];
+        const uint32_t *pwch = sro->pwch[channel];
+        uint64_t dest = s5m2_sen_u64(&pwch[0x40 / 4]);
+
+        if (!sro->raw[channel] || sro->raw_read_x[channel] != window->read_x ||
+            sro->raw_read_width[channel] != window->read_width ||
+            s5m2_isp_trigger_read(block, base + S5M2_SRO_P2M_BASE + delta, 4) != 1 ||
+            s5m2_isp_trigger_read(block, base + S5M2_SRO_PWCH_BASE + delta, 4) != 1 ||
+            p2m[0x04 / 4] != 1 || p2m[0x08 / 4] != 0x300 ||
+            p2m[0x0c / 4] != 0x800 || p2m[0x10 / 4] ||
+            p2m[0x14 / 4] != 0xffff || p2m[0x18 / 4] != 0xce ||
+            p2m[0x50 / 4] != 4 || p2m[0x54 / 4] != window->write_x ||
+            p2m[0x58 / 4] != S5M2_SRO_OUTPUT_LINES ||
+            p2m[0x5c / 4] != window->write_width || p2m[0x78 / 4] ||
+            pwch[0x04 / 4] != 1 || pwch[0x0c / 4] != 0x203 ||
+            pwch[0x80 / 4] != pitch || dest < S5M2_RAM_BASE ||
+            span > capacity || dest - S5M2_RAM_BASE > capacity - span) {
+            return;
+        }
+        offsets[channel] = dest - S5M2_RAM_BASE;
+    }
+    if (offsets[1] != offsets[0] + pitch / 2) {
+        return;
+    }
+    for (unsigned channel = 0; channel < S5M2_SRO_RAW_CHANNELS; channel++) {
+        size_t length;
+        const void *encoded = g_bytes_get_data(sro->raw[channel], &length);
+
+        if (length != SEN_RAW_SIZE || memcmp(encoded, s->sensor_write.frame, length)) {
+            return;
+        }
+    }
+
+    uint8_t *ddr = memory_region_get_ram_ptr(ram);
+
+    for (unsigned row = 0; row < S5M2_SRO_OUTPUT_LINES; row++) {
+        for (unsigned channel = 0; channel < S5M2_SRO_RAW_CHANNELS; channel++) {
+            memcpy(ddr + offsets[channel] + row * pitch, src, row_bytes);
+            src += row_bytes;
+        }
+    }
+    memory_region_set_dirty(ram, offsets[0], offsets[1] - offsets[0] + span);
+    sro->written = true;
+    for (unsigned channel = 0; channel < S5M2_SRO_RAW_CHANNELS; channel++) {
+        sro->output_addresses[window - s5m2_sro_windows][channel] =
+            S5M2_RAM_BASE + offsets[channel];
+        sro->pwch[channel][S5M2_SRO_PWCH_INT_FLAG / 4] |= S5M2_SRO_PWCH_DONE;
+    }
+    if (akick_running) {
+        s5m2_sro_end_scan(s, pipe, akick_lines != 0);
+    } else {
+        s5m2_sro_irq(s, pipe);
+    }
 }
 
 static void s5m2_isp_trigger_write(void *opaque, hwaddr off, uint64_t value,
@@ -4304,9 +5701,61 @@ static void s5m2_isp_trigger_write(void *opaque, hwaddr off, uint64_t value,
                 if (pipe == j || pipe == S5M2_ISP_PIPES) {
                     block->running[j][i] =
                         extract32(value, s5m2_isp_trigger_shift(block, reg), 2) == 1;
+                    if (block->sro_machine) {
+                        s5m2_sro_update_reader(block, j, reg, block->running[j][i]);
+                        if (block->running[j][i]) {
+                            s5m2_sro_write_raw(block, j);
+                        } else if (!block->sro_machine->sro_registers[j].raw[0] &&
+                                   !block->sro_machine->sro_registers[j].raw[1]) {
+                            block->sro_machine->sro_registers[j].written = false;
+                        }
+                    }
                 }
             }
             return;
+        }
+    }
+
+    if (block->sro_machine) {
+        bool prch = reg >= S5M2_SRO_PRCH_BASE &&
+                    reg < S5M2_SRO_PRCH_BASE +
+                          S5M2_SRO_RAW_CHANNELS * S5M2_SRO_PRCH_STRIDE;
+        unsigned prch_reg = (reg - S5M2_SRO_PRCH_BASE) % S5M2_SRO_PRCH_STRIDE;
+        bool pwch = reg >= S5M2_SRO_PWCH_BASE && reg < S5M2_SRO_M2P_BASE;
+        unsigned pwch_reg = (reg - S5M2_SRO_PWCH_BASE) % S5M2_SRO_PWCH_STRIDE;
+        bool clear = reg == S5M2_SRO_TOP_INT_FLAG || reg == S5M2_SRO_AKICK_INT_FLAG ||
+                     (pwch && pwch_reg == S5M2_SRO_PWCH_INT_FLAG) ||
+                     (prch && prch_reg == S5M2_SRO_PRCH_INT_FLAG);
+
+        if (reg == S5M2_SRO_AKICK_TRIGGER) {
+            value = deposit32(value, 0, 2, (value & 3) == 1 ? 1 : 2);
+        }
+        for (unsigned j = 0; j < S5M2_ISP_PIPES; j++) {
+            if (pipe == j || pipe == S5M2_ISP_PIPES) {
+                S5M2SroRegisters *sro = &block->sro_machine->sro_registers[j];
+                uint32_t *slot = s5m2_sro_register(sro, reg);
+
+                if (slot) {
+                    *slot = clear ? *slot & ~(uint32_t)value : value;
+                    if ((prch && (clear || prch_reg == S5M2_SRO_PRCH_INT_ENABLE)) ||
+                        (pwch && (clear || pwch_reg == S5M2_SRO_PWCH_INT_ENABLE)) ||
+                        reg == S5M2_SRO_AKICK_INT_ENABLE ||
+                        reg == S5M2_SRO_AKICK_INT_FLAG) {
+                        s5m2_sro_irq(block->sro_machine, j);
+                    }
+                    if (reg == S5M2_SRO_AKICK_TRIGGER) {
+                        if ((value & 3) == 1) {
+                            s5m2_sro_write_raw(block, j);
+                            s5m2_sro_finish_direct(block->sro_machine, j);
+                        } else {
+                            sro->direct_scan_done = false;
+                        }
+                    }
+                    if (reg == S5M2_SRO_TOP_INT_ENABLE || reg == S5M2_SRO_TOP_INT_FLAG) {
+                        s5m2_sro_top_irq(block->sro_machine, j);
+                    }
+                }
+            }
         }
     }
 }
@@ -4318,11 +5767,522 @@ static const MemoryRegionOps s5m2_isp_trigger_ops = {
     .valid = { .min_access_size = 4, .max_access_size = 4 },
 };
 
+/* SRO TOP control and PWCH destination addresses also use 64-bit accesses. */
+static const MemoryRegionOps s5m2_sro_ops = {
+    .read = s5m2_isp_trigger_read,
+    .write = s5m2_isp_trigger_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 8 },
+    .impl = { .min_access_size = 4, .max_access_size = 4 },
+};
+
 static void s5m2_isp_trigger_reset(void *opaque)
 {
     S5M2IspTriggers *block = opaque;
 
     memset(block->running, 0, sizeof(block->running));
+    if (block->sro_machine) {
+        for (unsigned pipe = 0; pipe < S5M2_ISP_PIPES; pipe++) {
+            S5M2SroRegisters *sro = &block->sro_machine->sro_registers[pipe];
+
+            for (unsigned ch = 0; ch < ARRAY_SIZE(sro->raw); ch++) {
+                g_clear_pointer(&sro->raw[ch], g_bytes_unref);
+            }
+            memset(sro, 0, sizeof(*sro));
+            sro->akick[0x04 / 4] = 2;
+            s5m2_sro_irq(block->sro_machine, pipe);
+            s5m2_sro_top_irq(block->sro_machine, pipe);
+        }
+    }
+}
+
+static void s5m2_r2y_irq(S5M2R2y *r2y)
+{
+    const uint32_t *r = r2y->regs;
+    bool pending = r[S5M2_R2Y_YY_INT_ENABLE / 4] & r[S5M2_R2Y_YY_INT_FLAG / 4];
+
+    s5m2_rtos_peripheral_irq(r2y->machine, 177 + r2y->pipe - S5M2_GIC_INTERNAL,
+                            pending);
+}
+
+static void s5m2_r2y_still_output(S5M2R2y *r2y, const uint64_t out[2],
+                                  unsigned pitch, unsigned x, unsigned y,
+                                  unsigned width, unsigned height)
+{
+    S5M2R2yFrame *frame = &r2y->output;
+
+    if (y) {
+        return;
+    }
+    if (!x) {
+        *frame = (S5M2R2yFrame) {
+            .offset = { out[0], out[1] },
+            .pitch = pitch,
+            .width = width,
+            .height = height,
+        };
+    } else if (x == frame->width && x % 3 == 0 &&
+               pitch == frame->pitch && height == frame->height &&
+               out[0] == frame->offset[0] + x / 3 * 4 &&
+               out[1] == frame->offset[1] + x / 3 * 4) {
+        frame->width += width;
+    }
+}
+
+/* The still replay supplies two 12-bit planes in little-endian words.
+ * R2Y clips at 0x3ff in this mode, and the 3072-sample first window
+ * occupies 4096 output bytes. Pack three 10-bit samples into each word. */
+static void s5m2_r2y_write_still(S5M2R2y *r2y)
+{
+    S5M2MachineState *s = r2y->machine;
+    uint32_t *r = r2y->regs;
+    S5M2Ltm *ltm = &s->ltm;
+    uint64_t capacity = memory_region_size(MACHINE(s)->ram);
+    uint64_t in = s5m2_sen_u64(&r[0x9120 / 4]);
+    uint64_t x = in - S5M2_LTM_STILL_BASE;
+    uint64_t out[2] = {
+        s5m2_sen_u64(&r[0x9210 / 4]) - S5M2_RAM_BASE,
+        s5m2_sen_u64(&r[0x9218 / 4]) - S5M2_RAM_BASE,
+    };
+    uint32_t width = r[0x9234 / 4] >> 16;
+    uint32_t height = r[0x9238 / 4] >> 16;
+    uint32_t trim_x = r[0x9234 / 4] & 0x3fff;
+    uint32_t trim_y = r[0x9238 / 4] & 0x3fff;
+    uint32_t pitch = r[0x9220 / 4] & 0x7ffff;
+    uint32_t row_bytes = DIV_ROUND_UP(width, 3) * 4;
+    uint64_t span;
+    const uint8_t *source;
+    uint8_t *dest;
+
+    if (!ltm->still_row_end || ((r[S5M2_R2Y_F_CONTROL / 4] >> 8) & 3) != 1 ||
+        (r[S5M2_R2Y_READ_TRIGGER / 4] & 3) != 1 ||
+        (r[S5M2_R2Y_WRITE_TRIGGER / 4] & 3) != 1 ||
+        (r[0x9104 / 4] & 3) != 3 || r[0x9204 / 4] != 0x400078 ||
+        r[0x9140 / 4] != S5M2_LTM_STILL_PITCH ||
+        r[0x9144 / 4] != S5M2_LTM_STILL_PITCH ||
+        x >= ltm->still_row_end || (x & 1) ||
+        s5m2_sen_u64(&r[0x9128 / 4]) != in + S5M2_LTM_STILL_PLANE ||
+        !width || (width & 1) || row_bytes > pitch || !height ||
+        width + trim_x > r[0x9150 / 4] ||
+        height + trim_y > MIN(r[0x9154 / 4], S5M2_LTM_STILL_ROWS) ||
+        (width + trim_x) * 2 > ltm->still_row_end - x) {
+        return;
+    }
+    span = (uint64_t)(height - 1) * pitch + row_bytes;
+    if (span > capacity || out[0] > capacity - span || out[1] > capacity - span ||
+        ((out[0] | out[1]) & 3) || MAX(out[0], out[1]) - MIN(out[0], out[1]) < span) {
+        return;
+    }
+
+    source = memory_region_get_ram_ptr(&ltm->still_ram);
+    dest = memory_region_get_ram_ptr(MACHINE(s)->ram);
+    for (unsigned plane = 0; plane < 2; plane++) {
+        uint64_t input = plane * S5M2_LTM_STILL_PLANE + x + 2 * trim_x;
+
+        for (unsigned row = 0; row < height; row++) {
+            const uint8_t *samples = source + input +
+                (row + trim_y) * S5M2_LTM_STILL_PITCH;
+            uint8_t *line = dest + out[plane] + row * pitch;
+
+            for (unsigned col = 0; col < width; col += 3) {
+                uint32_t packed = 0;
+
+                for (unsigned sample = 0; sample < MIN(3u, width - col); sample++) {
+                    uint32_t value = lduw_le_p(samples + 2 * (col + sample)) >> 2;
+
+                    packed |= MIN(value, 0x3ffu) << (sample * 10);
+                }
+                stl_le_p(line + (col / 3) * 4, packed);
+            }
+        }
+        memory_region_set_dirty(MACHINE(s)->ram, out[plane], span);
+    }
+    s5m2_r2y_still_output(r2y, out, pitch, x / 2 + trim_x, trim_y, width, height);
+    r[S5M2_R2Y_F_CONTROL / 4] = deposit32(r[S5M2_R2Y_F_CONTROL / 4], 8, 2, 2);
+    r[S5M2_R2Y_READ_TRIGGER / 4] = deposit32(r[S5M2_R2Y_READ_TRIGGER / 4], 0, 2, 2);
+    r[S5M2_R2Y_WRITE_TRIGGER / 4] = deposit32(r[S5M2_R2Y_WRITE_TRIGGER / 4], 0, 2, 2);
+    r[S5M2_R2Y_YY_INT_FLAG / 4] |= S5M2_R2Y_YY_WRITE_END;
+    s5m2_r2y_irq(r2y);
+}
+
+static uint64_t s5m2_r2y_read(void *opaque, hwaddr off, unsigned size)
+{
+    S5M2R2y *r2y = opaque;
+
+    return r2y->regs[off / 4];
+}
+
+static void s5m2_r2y_write(void *opaque, hwaddr off, uint64_t value, unsigned size)
+{
+    S5M2R2y *r2y = opaque;
+    uint32_t *reg = &r2y->regs[off / 4];
+
+    switch (off) {
+    case S5M2_R2Y_F_CONTROL:
+        /* F_R2Y uses bits 9:8 for the same start/stop handshake. */
+        *reg = deposit32(value, 8, 2, extract32(value, 8, 2) == 1 ? 1 : 2);
+        s5m2_r2y_write_still(r2y);
+        break;
+    case S5M2_R2Y_READ_TRIGGER:
+    case S5M2_R2Y_WRITE_TRIGGER:
+        *reg = deposit32(value, 0, 2, (value & 3) == 1 ? 1 : 2);
+        s5m2_r2y_write_still(r2y);
+        break;
+    case S5M2_R2Y_AKICK_TRIGGER:
+        *reg = deposit32(value, 0, 2, (value & 3) == 1 ? 1 : 2);
+        break;
+    case S5M2_R2Y_F_INT_FLAG:
+    case S5M2_R2Y_AKICK_INT_FLAG:
+    case S5M2_R2Y_YY_INT_FLAG2:
+        *reg &= ~(uint32_t)value;
+        break;
+    case S5M2_R2Y_YY_INT_FLAG:
+        *reg &= ~(uint32_t)value;
+        s5m2_r2y_irq(r2y);
+        break;
+    case S5M2_R2Y_YY_INT_ENABLE:
+        *reg = value;
+        s5m2_r2y_irq(r2y);
+        break;
+    default:
+        *reg = value;
+        break;
+    }
+}
+
+static const MemoryRegionOps s5m2_r2y_ops = {
+    .read = s5m2_r2y_read,
+    .write = s5m2_r2y_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 8 },
+    .impl = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+static void s5m2_r2y_reset(void *opaque)
+{
+    S5M2R2y *r2y = opaque;
+
+    memset(r2y->regs, 0, sizeof(r2y->regs));
+    r2y->output = (S5M2R2yFrame) { 0 };
+    r2y->regs[S5M2_R2Y_F_CONTROL / 4] = 0x200;
+    r2y->regs[S5M2_R2Y_AKICK_TRIGGER / 4] = 2;
+    r2y->regs[S5M2_R2Y_READ_TRIGGER / 4] = 2;
+    r2y->regs[S5M2_R2Y_WRITE_TRIGGER / 4] = 2;
+    s5m2_r2y_irq(r2y);
+}
+
+static void s5m2_cnr_irq(S5M2Cnr *cnr)
+{
+    uint32_t pending = 0;
+
+    for (unsigned channel = 0; channel < S5M2_CNR_CHANNELS; channel++) {
+        const uint32_t *r = &cnr->regs[channel * (S5M2_CNR_STRIDE / 4)];
+
+        pending |= r[S5M2_CNR_INT_ENABLE / 4] & r[S5M2_CNR_INT_FLAG / 4];
+    }
+    s5m2_rtos_peripheral_irq(cnr->machine, 172 - S5M2_GIC_INTERNAL, !!pending);
+}
+
+/* Copy the valid rows of the still replay's overlapping offline stripes.
+ * The packed samples remain unchanged at this stage. */
+static void s5m2_cnr_write_stripe(S5M2Cnr *cnr, uint32_t *r)
+{
+    S5M2MachineState *s = cnr->machine;
+    MemoryRegion *ddr = MACHINE(s)->ram;
+    uint64_t capacity = memory_region_size(ddr);
+    uint32_t mode = r[0x14 / 4];
+    unsigned trim_start = (mode & BIT(0)) ? S5M2_CNR_OVERLAP : 0;
+    unsigned trim_end = (mode & BIT(4)) ? S5M2_CNR_OVERLAP : 0;
+    unsigned width = r[0x84 / 4];
+    unsigned height = r[0x88 / 4];
+    uint64_t source[2] = {
+        s5m2_sen_u64(&r[0xa0 / 4]) - S5M2_RAM_BASE,
+        s5m2_sen_u64(&r[0xb0 / 4]) - S5M2_RAM_BASE,
+    };
+    uint64_t dest[2] = {
+        s5m2_sen_u64(&r[0xc8 / 4]) - S5M2_RAM_BASE,
+        s5m2_sen_u64(&r[0xd8 / 4]) - S5M2_RAM_BASE,
+    };
+    unsigned out_pitch[2] = { r[0xd0 / 4], r[0xe8 / 4] };
+    const S5M2R2yFrame *frame = NULL;
+    unsigned rows, row_bytes;
+    uint64_t span[2], input_span;
+    uint8_t *ram;
+
+    if (!s->ltm.still_row_end || !(r[0x04 / 4] & 1) || r[0x80 / 4] != 0x42 ||
+        height <= trim_start + trim_end) {
+        return;
+    }
+    for (unsigned pipe = 0; pipe < S5M2_ISP_PIPES; pipe++) {
+        const S5M2R2yFrame *candidate = &s->r2y[pipe].output;
+        uint64_t offset = source[0] - candidate->offset[0];
+
+        if (candidate->width && width == ROUND_UP(candidate->width, 16) &&
+            offset % candidate->pitch == 0 &&
+            offset / candidate->pitch + height <= candidate->height &&
+            r[0xa8 / 4] == candidate->pitch && r[0xc0 / 4] == candidate->pitch &&
+            source[1] == candidate->offset[1] + offset) {
+            frame = candidate;
+            break;
+        }
+    }
+    if (!frame) {
+        return;
+    }
+
+    rows = height - trim_start - trim_end;
+    row_bytes = DIV_ROUND_UP(frame->width, 3) * 4;
+    input_span = (uint64_t)(frame->height - 1) * frame->pitch + row_bytes;
+
+    for (unsigned plane = 0; plane < 2; plane++) {
+        span[plane] = (uint64_t)(rows - 1) * out_pitch[plane] + row_bytes;
+        if (row_bytes > out_pitch[plane] || span[plane] > capacity ||
+            dest[plane] > capacity - span[plane]) {
+            return;
+        }
+        for (unsigned input = 0; input < 2; input++) {
+            if (dest[plane] < frame->offset[input] + input_span &&
+                frame->offset[input] < dest[plane] + span[plane]) {
+                return;
+            }
+        }
+    }
+    if (dest[0] < dest[1] + span[1] && dest[1] < dest[0] + span[0]) {
+        return;
+    }
+
+    ram = memory_region_get_ram_ptr(ddr);
+    for (unsigned plane = 0; plane < 2; plane++) {
+        uint64_t input = source[plane] + (uint64_t)trim_start * frame->pitch;
+
+        for (unsigned row = 0; row < rows; row++) {
+            memcpy(ram + dest[plane] + (uint64_t)row * out_pitch[plane],
+                   ram + input + (uint64_t)row * frame->pitch, row_bytes);
+        }
+        memory_region_set_dirty(ddr, dest[plane], span[plane]);
+    }
+    r[S5M2_CNR_TRIGGER / 4] = 0;
+    r[S5M2_CNR_INT_FLAG / 4] |= S5M2_CNR_DONE;
+    s5m2_cnr_irq(cnr);
+}
+
+static uint64_t s5m2_cnr_read(void *opaque, hwaddr off, unsigned size)
+{
+    S5M2Cnr *cnr = opaque;
+
+    return cnr->regs[off / 4];
+}
+
+static void s5m2_cnr_write(void *opaque, hwaddr off, uint64_t value, unsigned size)
+{
+    S5M2Cnr *cnr = opaque;
+    unsigned channel = off / S5M2_CNR_STRIDE;
+    unsigned reg = off % S5M2_CNR_STRIDE;
+    uint32_t *slot = &cnr->regs[off / 4];
+
+    if (channel >= S5M2_CNR_CHANNELS) {
+        *slot = value;
+        return;
+    }
+    if (reg == S5M2_CNR_INT_FLAG) {
+        *slot &= ~(uint32_t)value;
+        s5m2_cnr_irq(cnr);
+    } else {
+        *slot = value;
+        if (reg == S5M2_CNR_TRIGGER && (value & 1)) {
+            s5m2_cnr_write_stripe(cnr, &cnr->regs[channel * (S5M2_CNR_STRIDE / 4)]);
+        } else if (reg == S5M2_CNR_INT_ENABLE) {
+            s5m2_cnr_irq(cnr);
+        }
+    }
+}
+
+static const MemoryRegionOps s5m2_cnr_ops = {
+    .read = s5m2_cnr_read,
+    .write = s5m2_cnr_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 8 },
+    .impl = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+static void s5m2_cnr_reset(void *opaque)
+{
+    S5M2Cnr *cnr = opaque;
+
+    memset(cnr->regs, 0, sizeof(cnr->regs));
+    s5m2_cnr_irq(cnr);
+}
+
+static void s5m2_ltm_irq(S5M2Ltm *ltm, unsigned pipe)
+{
+    const uint32_t *r = ltm->regs[pipe];
+    bool pending = r[S5M2_LTM_INT_FLAG / 4] & r[S5M2_LTM_INT_ENABLE / 4];
+
+    s5m2_rtos_peripheral_irq(ltm->machine, 173 + pipe - S5M2_GIC_INTERNAL,
+                           pending);
+}
+
+/* The observed still layout takes the paired SRO output as its input.
+ * A host frame supplies the bytes at the end of LTM processing. */
+static void s5m2_ltm_complete(S5M2MachineState *s, unsigned pipe)
+{
+    S5M2Ltm *ltm = &s->ltm;
+    S5M2SroRegisters *sro = &s->sro_registers[pipe];
+    S5M2LtmWindow *request = &ltm->window[pipe];
+    uint32_t *r = ltm->regs[pipe];
+    uint64_t reader = s5m2_sro_direct_pair(sro);
+    bool same_window = false;
+    size_t row_bytes;
+    uint8_t *ram;
+
+    if (!request->width || request->finished || !reader) {
+        return;
+    }
+    for (unsigned window = 0; window < ARRAY_SIZE(s5m2_sro_windows); window++) {
+        if (s5m2_sro_output_contains(sro, window, 0, reader, 1) &&
+            s5m2_sro_output_contains(sro, window, 0, request->source, 1)) {
+            same_window = true;
+            break;
+        }
+    }
+    if (!same_window) {
+        return;
+    }
+
+    row_bytes = request->width * 2;
+    ram = memory_region_get_ram_ptr(&ltm->still_ram);
+    for (unsigned plane = 0; plane < 2; plane++) {
+        size_t offset = plane * S5M2_LTM_STILL_PLANE + request->x;
+        size_t span = (S5M2_LTM_STILL_ROWS - 1) * S5M2_LTM_STILL_PITCH + row_bytes;
+
+        for (unsigned row = 0; row < S5M2_LTM_STILL_ROWS; row++) {
+            size_t start = offset + row * S5M2_LTM_STILL_PITCH;
+
+            memcpy(ram + start, ltm->frame + start, row_bytes);
+        }
+        memory_region_set_dirty(&ltm->still_ram, offset, span);
+    }
+    request->finished = true;
+    if (request->x == 0 || request->x == ltm->still_row_end) {
+        ltm->still_row_end = request->x + row_bytes;
+    }
+    r[S5M2_LTM_INT_FLAG / 4] |= S5M2_LTM_FINFL;
+    s5m2_ltm_irq(ltm, pipe);
+}
+
+static void s5m2_ltm_start(S5M2Ltm *ltm, unsigned pipe)
+{
+    const uint32_t *r = ltm->regs[pipe];
+    S5M2LtmWindow *request = &ltm->window[pipe];
+    uint64_t source = s5m2_sen_u64(&r[0x860 / 4]);
+    uint64_t output = s5m2_sen_u64(&r[0x870 / 4]);
+    uint64_t x = output - S5M2_LTM_STILL_BASE;
+    uint32_t width = r[0x880 / 4];
+
+    /* The second horizontal window uses START while the first is still
+     * marked running. Latch its geometry at the new trigger. */
+    if (!ltm->frame || !source || s5m2_sen_u64(&r[0x868 / 4]) != source ||
+        x >= S5M2_LTM_STILL_PITCH || (x & 1) || !width ||
+        width > (S5M2_LTM_STILL_PITCH - x) / 2 ||
+        s5m2_sen_u64(&r[0x878 / 4]) != output + S5M2_LTM_STILL_PLANE ||
+        r[0x888 / 4] != S5M2_LTM_STILL_ROWS ||
+        r[0x8c0 / 4] != S5M2_LTM_STILL_PITCH ||
+        r[0x8c8 / 4] != S5M2_LTM_STILL_PITCH) {
+        *request = (S5M2LtmWindow) { 0 };
+        return;
+    }
+    if (request->source != source || request->x != x || request->width != width) {
+        *request = (S5M2LtmWindow) { .source = source, .x = x, .width = width };
+    }
+    s5m2_ltm_complete(ltm->machine, pipe);
+}
+
+static uint64_t s5m2_ltm_read(void *opaque, hwaddr off, unsigned size)
+{
+    S5M2Ltm *ltm = opaque;
+    unsigned pipe = off / S5M2_LTM_STRIDE;
+    unsigned reg = off % S5M2_LTM_STRIDE;
+
+    return pipe < S5M2_ISP_PIPES && reg < sizeof(ltm->regs[0]) ?
+           ltm->regs[pipe][reg / 4] : 0;
+}
+
+static void s5m2_ltm_write(void *opaque, hwaddr off, uint64_t value, unsigned size)
+{
+    S5M2Ltm *ltm = opaque;
+    unsigned pipe = off / S5M2_LTM_STRIDE;
+    unsigned reg = off % S5M2_LTM_STRIDE;
+
+    if (reg >= sizeof(ltm->regs[0])) {
+        return;
+    }
+    if (reg == S5M2_LTM_AKICK_TRIGGER || reg == S5M2_LTM_MAP_TRIGGER ||
+        reg == S5M2_LTM_MAIN_TRIGGER) {
+        value = deposit32(value, 0, 2, (value & 3) == 1 ? 1 : 2);
+    }
+    for (unsigned i = 0; i < S5M2_ISP_PIPES; i++) {
+        if (pipe == i || pipe == S5M2_ISP_PIPES) {
+            uint32_t *slot = &ltm->regs[i][reg / 4];
+
+            *slot = reg == S5M2_LTM_INT_FLAG ? *slot & ~(uint32_t)value : value;
+            if (reg == S5M2_LTM_MAIN_TRIGGER) {
+                if ((value & 3) == 1) {
+                    s5m2_ltm_start(ltm, i);
+                } else {
+                    ltm->window[i] = (S5M2LtmWindow) { 0 };
+                }
+            } else if (reg == S5M2_LTM_INT_ENABLE || reg == S5M2_LTM_INT_FLAG) {
+                s5m2_ltm_irq(ltm, i);
+            }
+        }
+    }
+}
+
+static const MemoryRegionOps s5m2_ltm_ops = {
+    .read = s5m2_ltm_read,
+    .write = s5m2_ltm_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 8 },
+    .impl = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+static void s5m2_ltm_reset(void *opaque)
+{
+    S5M2Ltm *ltm = opaque;
+
+    memset(ltm->regs, 0, sizeof(ltm->regs));
+    memset(ltm->window, 0, sizeof(ltm->window));
+    ltm->still_row_end = 0;
+    for (unsigned i = 0; i < S5M2_ISP_PIPES; i++) {
+        ltm->regs[i][S5M2_LTM_AKICK_TRIGGER / 4] = 2;
+        ltm->regs[i][S5M2_LTM_MAP_TRIGGER / 4] = 2;
+        ltm->regs[i][S5M2_LTM_MAIN_TRIGGER / 4] = 2;
+        s5m2_ltm_irq(ltm, i);
+    }
+}
+
+static void s5m2_ltm_load_frame(S5M2MachineState *s, MemoryRegion *sysmem)
+{
+    const char *path = getenv("S5M2_LTM_YC_FRAME");
+    size_t expected_size = 2 * S5M2_LTM_STILL_PLANE;
+    g_autofree char *pixels = NULL;
+    gsize size;
+    struct stat st;
+
+    if (!path) {
+        return;
+    }
+    if (stat(path, &st) < 0 || !S_ISREG(st.st_mode) ||
+        st.st_size != expected_size ||
+        !g_file_get_contents(path, &pixels, &size, NULL) || size != expected_size) {
+        error_report("s5m2: S5M2_LTM_YC_FRAME must be a regular file of %zu bytes: %s",
+                     expected_size, path);
+        exit(EXIT_FAILURE);
+    }
+    s->ltm.frame = (uint8_t *)g_steal_pointer(&pixels);
+    memory_region_init_ram_nomigrate(&s->ltm.still_ram, OBJECT(s),
+                                     "s5m2.ltm-still", size, &error_fatal);
+    memory_region_add_subregion(sysmem, S5M2_LTM_STILL_BASE, &s->ltm.still_ram);
 }
 
 static void s5m2_tdnr_irq(S5M2Tdnr *tdnr, unsigned pipe)
@@ -4333,27 +6293,32 @@ static void s5m2_tdnr_irq(S5M2Tdnr *tdnr, unsigned pipe)
                                      r[S5M2_TDNR_INT_ENABLE / 4]));
 }
 
-/* V3.7's IM_COMP mode 9 gives the TDNR port precisely twice the DDR
- * byte address and line pitch. Validate both planes before accepting DMA. */
+/* IM_COMP mode 9 doubles the DDR address and line pitch on the bus.
+ * The captured still layout bypasses that converter. Its two high addresses
+ * have experimental backing only when a matching host frame is supplied. */
 static void s5m2_tdnr_submit(S5M2Tdnr *tdnr, unsigned pipe)
 {
     const uint32_t *r = tdnr->regs[pipe];
     S5M2TdnrWrite request = { 0 };
+    bool still = r[0x040 / 4] == S5M2_TDNR_STILL_MODE;
+    uint64_t base = still ? S5M2_TDNR_STILL_BASE : S5M2_RAM_BASE;
+    unsigned address_shift = still ? 0 : 1;
     uint64_t ram_size;
     unsigned slot;
 
-    if (!tdnr->ram || r[0x040 / 4] != 0x111 || r[0x044 / 4] != 0x10011 ||
+    if (!tdnr->ram || r[0x044 / 4] != 0x10011 ||
         r[0x170 / 4] || r[0x174 / 4] || r[0x184 / 4]) {
         return;
     }
     for (unsigned i = 0; i < ARRAY_SIZE(s5m2_tdnr_formats); i++) {
-        unsigned stride = s5m2_tdnr_formats[i].ddr_pitch * 2;
+        unsigned stride = s5m2_tdnr_formats[i].pitch << address_shift;
         unsigned size = s5m2_tdnr_formats[i].width |
                         s5m2_tdnr_formats[i].height << 16;
 
-        if (r[0x048 / 4] == size && r[0x180 / 4] == (stride | stride << 16)) {
+        if (r[0x040 / 4] == s5m2_tdnr_formats[i].mode &&
+            r[0x048 / 4] == size && r[0x180 / 4] == (stride | stride << 16)) {
             request.data = tdnr->frames[i];
-            request.plane_size = s5m2_tdnr_formats[i].ddr_pitch *
+            request.plane_size = s5m2_tdnr_formats[i].pitch *
                                  s5m2_tdnr_formats[i].height;
             break;
         }
@@ -4362,17 +6327,18 @@ static void s5m2_tdnr_submit(S5M2Tdnr *tdnr, unsigned pipe)
         return;
     }
 
-    ram_size = memory_region_size(tdnr->ram);
+    request.ram = still ? &tdnr->still_ram : tdnr->ram;
+    ram_size = memory_region_size(request.ram);
     for (unsigned i = 0; i < 2; i++) {
         unsigned reg = 0x160 / 4 + 2 * i;
         uint64_t bus = r[reg] | (uint64_t)r[reg + 1] << 32;
-        uint64_t pa = bus >> 1;
+        uint64_t pa = bus >> address_shift;
 
-        if ((bus & 1) || pa < S5M2_RAM_BASE || ram_size < request.plane_size ||
-            pa - S5M2_RAM_BASE > ram_size - request.plane_size) {
+        if ((bus & 1) || pa < base || ram_size < request.plane_size ||
+            pa - base > ram_size - request.plane_size) {
             return;
         }
-        request.offset[i] = pa - S5M2_RAM_BASE;
+        request.offset[i] = pa - base;
     }
     if (MAX(request.offset[0], request.offset[1]) -
         MIN(request.offset[0], request.offset[1]) < request.plane_size) {
@@ -4386,20 +6352,21 @@ static void s5m2_tdnr_submit(S5M2Tdnr *tdnr, unsigned pipe)
     tdnr->queued[pipe] = slot + 1;
 }
 
-static void s5m2_tdnr_frame(S5M2Tdnr *tdnr)
+static void s5m2_tdnr_frame(S5M2Tdnr *tdnr, bool sensor_receiving)
 {
     for (unsigned pipe = 0; pipe < S5M2_ISP_PIPES; pipe++) {
         const S5M2TdnrWrite *req = &tdnr->requests[pipe][0];
         uint8_t *ram;
 
-        if (!tdnr->queued[pipe]) {
+        if (!tdnr->queued[pipe] ||
+            (req->ram == &tdnr->still_ram && !sensor_receiving)) {
             continue;
         }
-        ram = memory_region_get_ram_ptr(tdnr->ram);
+        ram = memory_region_get_ram_ptr(req->ram);
         for (unsigned plane = 0; plane < 2; plane++) {
             memcpy(ram + req->offset[plane], req->data + plane * req->plane_size,
                    req->plane_size);
-            memory_region_set_dirty(tdnr->ram, req->offset[plane], req->plane_size);
+            memory_region_set_dirty(req->ram, req->offset[plane], req->plane_size);
         }
         if (--tdnr->queued[pipe]) {
             tdnr->requests[pipe][0] = tdnr->requests[pipe][1];
@@ -4409,7 +6376,7 @@ static void s5m2_tdnr_frame(S5M2Tdnr *tdnr)
     }
 }
 
-static void s5m2_tdnr_load_frames(S5M2MachineState *s)
+static void s5m2_tdnr_load_frames(S5M2MachineState *s, MemoryRegion *sysmem)
 {
     const char *directory = getenv("S5M2_TDNR_FRAMES");
     S5M2Tdnr *tdnr = &s->tdnr;
@@ -4424,7 +6391,7 @@ static void s5m2_tdnr_load_frames(S5M2MachineState *s)
     for (unsigned i = 0; i < ARRAY_SIZE(s5m2_tdnr_formats); i++) {
         g_autofree char *path = g_build_filename(directory,
                                                  s5m2_tdnr_formats[i].name, NULL);
-        size_t size = 2 * s5m2_tdnr_formats[i].ddr_pitch *
+        size_t size = 2 * s5m2_tdnr_formats[i].pitch *
                       s5m2_tdnr_formats[i].height;
         struct stat st;
         FILE *file;
@@ -4453,6 +6420,15 @@ static void s5m2_tdnr_load_frames(S5M2MachineState *s)
         }
         fclose(file);
         tdnr->ram = MACHINE(s)->ram;
+        if (s5m2_tdnr_formats[i].mode == S5M2_TDNR_STILL_MODE) {
+            memory_region_init_ram_nomigrate(&tdnr->still_ram, OBJECT(s),
+                                             "s5m2.tdnr-still", size,
+                                             &error_fatal);
+            memory_region_add_subregion(sysmem, S5M2_TDNR_STILL_BASE,
+                                        &tdnr->still_ram);
+        } else {
+            tdnr->preview_supplied = true;
+        }
     }
     if (!tdnr->ram) {
         error_report("s5m2: no supported TDNR frame files in %s", directory);
@@ -4615,12 +6591,14 @@ static void s5m2_create_isp_triggers(S5M2MachineState *s,
                                      const unsigned *offsets, size_t count)
 {
     unsigned ports = dual_pipe ? S5M2_ISP_PIPES + 1 : 1;
+    const MemoryRegionOps *ops = block->sro_machine ?
+                                 &s5m2_sro_ops : &s5m2_isp_trigger_ops;
 
     assert(count <= S5M2_ISP_MAX_TRIGGERS);
     block->pipe_stride = stride;
     block->offsets = offsets;
     block->count = count;
-    memory_region_init_io(&block->mmio, OBJECT(s), &s5m2_isp_trigger_ops, block,
+    memory_region_init_io(&block->mmio, OBJECT(s), ops, block,
                           name, ports * stride);
     memory_region_add_subregion(sysmem, base, &block->mmio);
     qemu_register_reset(s5m2_isp_trigger_reset, block);
@@ -4630,25 +6608,20 @@ static void s5m2_create_isp_triggers(S5M2MachineState *s,
  * stopped (state 2) and can update the last one while active (state 3). */
 static uint64_t s5m2_br_read(void *opaque, hwaddr off, unsigned size)
 {
-    S5M2BufferReader *br = opaque;
-    uint32_t *regs = br->regs[off / S5M2_BR_STRIDE];
-    unsigned reg = off % S5M2_BR_STRIDE;
+    uint32_t *regs = opaque;
 
-    if (reg == 0) {
+    if (off == 0) {
         return 2 | (regs[0] & 1);
     }
-    return reg < sizeof(br->regs[0]) ? regs[reg / 4] : 0;
+    return regs[off / 4];
 }
 
 static void s5m2_br_write(void *opaque, hwaddr off, uint64_t value,
                           unsigned size)
 {
-    S5M2BufferReader *br = opaque;
-    unsigned reg = off % S5M2_BR_STRIDE;
+    uint32_t *regs = opaque;
 
-    if (reg < sizeof(br->regs[0])) {
-        br->regs[off / S5M2_BR_STRIDE][reg / 4] = value;
-    }
+    regs[off / 4] = value;
 }
 
 static const MemoryRegionOps s5m2_br_ops = {
@@ -4667,11 +6640,351 @@ static void s5m2_br_reset(void *opaque)
 
 static void s5m2_create_br(S5M2MachineState *s, S5M2BufferReader *br,
                            MemoryRegion *sysmem, const char *name,
-                           hwaddr base, hwaddr size)
+                           hwaddr base, unsigned count)
 {
-    memory_region_init_io(&br->mmio, OBJECT(s), &s5m2_br_ops, br, name, size);
-    memory_region_add_subregion(sysmem, base, &br->mmio);
+    assert(count <= ARRAY_SIZE(br->regs));
+    for (unsigned i = 0; i < count; i++) {
+        memory_region_init_io(&br->mmio[i], OBJECT(s), &s5m2_br_ops,
+                              br->regs[i], name, sizeof(br->regs[i]));
+        memory_region_add_subregion(sysmem, base + i * S5M2_BR_STRIDE,
+                                    &br->mmio[i]);
+    }
     qemu_register_reset(s5m2_br_reset, br);
+}
+
+static void s5m2_sro_buffer_descriptors_reset(void *opaque)
+{
+    S5M2SroBufferDescriptors *descriptors = opaque;
+
+    memset(descriptors->regs, 0, sizeof(descriptors->regs));
+}
+
+static void s5m2_create_sro_buffer_descriptors(S5M2MachineState *s,
+                                              MemoryRegion *sysmem, hwaddr base)
+{
+    S5M2SroBufferDescriptors *descriptors = &s->sro_buffer_descriptors;
+
+    for (unsigned i = 0; i < ARRAY_SIZE(descriptors->regs); i++) {
+        memory_region_init_io(&descriptors->mmio[i], OBJECT(s),
+                              &s5m2_config_words_ops, descriptors->regs[i],
+                              "s5m2.addrconv-br2-descriptor",
+                              sizeof(descriptors->regs[i]));
+        memory_region_add_subregion(sysmem, base + S5M2_BR_DESCRIPTOR_OFFSET +
+                                    i * S5M2_BR_STRIDE, &descriptors->mmio[i]);
+    }
+    qemu_register_reset(s5m2_sro_buffer_descriptors_reset, descriptors);
+}
+
+static void s5m2_ldcha_irq(S5M2Stu *stu, bool level)
+{
+    s5m2_rtos_peripheral_irq(stu->machine, LDCHA_INTID - S5M2_GIC_INTERNAL,
+                            level);
+}
+
+static void s5m2_ldcha_transfer(S5M2Stu *stu)
+{
+    uint32_t *r = stu->regs;
+    MemoryRegion *ram = MACHINE(stu->machine)->ram;
+    unsigned width = r[LDCHA_WIDTH / 4] >> 4;
+    unsigned height = r[LDCHA_HEIGHT / 4] >> 4;
+    uint32_t format = r[LDCHA_FORMAT / 4];
+    unsigned nx = extract32(format, 8, 6);
+    unsigned ny = extract32(format, 16, 6);
+    unsigned sx = extract32(format, 0, 3);
+    unsigned sy = extract32(format, 4, 3);
+    uint32_t length = r[STU_LENGTH / 4];
+    uint64_t dest = ((uint64_t)extract32(r[STU_DDR_HIGH / 4], 12, 8) << 28) |
+                    extract32(r[STU_DDR_LOW / 4], 0, 28);
+    uint64_t capacity = memory_region_size(ram);
+    uint64_t offset = dest - S5M2_RAM_BASE;
+    uint64_t columns, rows, words_per_tile, expected;
+    g_autofree char *name = NULL;
+    g_autofree char *path = NULL;
+    g_autofree char *grid = NULL;
+    gsize size;
+    struct stat st;
+
+    if (!stu->grid_dir || !(r[STU_TRANSFER / 4] & 1) ||
+        (format & 0xff000000) != BIT(28) || nx < 2 || ny < 2 ||
+        !width || width > 8192 || !height || height > 8192 ||
+        !length || length > 0xffffff || length > capacity ||
+        (dest & 63) || offset > capacity - length) {
+        return;
+    }
+
+    /* Match the packed-grid transfer size calculated by the V3.7 driver. */
+    columns = DIV_ROUND_UP(width, (nx - 1) << sx);
+    rows = DIV_ROUND_UP(height, (ny - 1) << sy);
+    words_per_tile = 2 + (2 * nx * ny) / 3;
+    if (((columns * rows * words_per_tile) & 7) == 1) {
+        if (columns > rows) {
+            columns++;
+        } else {
+            rows++;
+        }
+    }
+    expected = columns * rows * words_per_tile * sizeof(uint64_t);
+    if (length != expected) {
+        return;
+    }
+
+    name = g_strdup_printf("%ux%u-%08x.grid", width, height, format);
+    path = g_build_filename(stu->grid_dir, name, NULL);
+    if (stat(path, &st) < 0 || !S_ISREG(st.st_mode) || st.st_size != length ||
+        !g_file_get_contents(path, &grid, &size, NULL) || size != length) {
+        return;
+    }
+
+    memcpy((uint8_t *)memory_region_get_ram_ptr(ram) + offset, grid, size);
+    memory_region_set_dirty(ram, offset, size);
+    r[STU_TRANSFER / 4] &= ~1u;
+    r[LDCHA_RUN / 4] &= ~1u;
+    s5m2_ldcha_irq(stu, true);
+}
+
+static uint64_t s5m2_stu_read(void *opaque, hwaddr off, unsigned size)
+{
+    S5M2Stu *stu = opaque;
+
+    return stu->regs[off / 4];
+}
+
+static void s5m2_stu_write(void *opaque, hwaddr off, uint64_t value, unsigned size)
+{
+    S5M2Stu *stu = opaque;
+
+    stu->regs[off / 4] = value;
+    if (off == LDCHA_RUN && (value & 1)) {
+        s5m2_ldcha_transfer(stu);
+    } else if ((off == STU_RESET && (value & BIT(10))) ||
+               (off == LDCHA_RUN && !(value & 1))) {
+        s5m2_ldcha_irq(stu, false);
+    }
+}
+
+static const MemoryRegionOps s5m2_stu_ops = {
+    .read = s5m2_stu_read,
+    .write = s5m2_stu_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 8 },
+    .impl = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+static void s5m2_stu_reset(void *opaque)
+{
+    S5M2Stu *stu = opaque;
+
+    memset(stu->regs, 0, sizeof(stu->regs));
+    s5m2_ldcha_irq(stu, false);
+}
+
+enum {
+    IPU_INT_ENABLE = 0,
+    IPU_INT_CLEAR = 4,
+    IPU_INT_STATUS = 8,
+    IPU_DCE_IDLE = 0x1c,
+    IPU_INTID = 149,
+    DCE_WORK_BANK = 0x200,
+    DCE_RUN = 0x208,
+    DCE_GRID_RUN = 0x20c,
+    DCE_DDR_BASE = 0x20008,
+    DCE_FIRST_IDLE = 7,
+    DCE_FIRST_DONE = 9,
+    DCE_IDLE_MASK = 0xff << DCE_FIRST_IDLE,
+};
+
+static void s5m2_ipu_irq(S5M2Ipu *ipu)
+{
+    uint32_t *regs = ipu->wrapper.regs;
+    bool pending = regs[IPU_INT_STATUS / 4] & regs[IPU_INT_ENABLE / 4];
+
+    s5m2_rtos_peripheral_irq(ipu->machine, IPU_INTID - S5M2_GIC_INTERNAL,
+                            pending);
+}
+
+static uint64_t s5m2_dce_address(const uint32_t *regs, uint32_t offset)
+{
+    uint64_t base = (uint64_t)regs[DCE_DDR_BASE / 4] << 32 |
+                    regs[DCE_DDR_BASE / 4 + 1];
+
+    /* The still DCE port presents the CNR buffers in a 31-bit aperture. */
+    return 0x400000000ULL | ((base + offset) & 0x7fffffff);
+}
+
+static bool s5m2_dce_process(S5M2IpuRegisters *bank)
+{
+    S5M2Ipu *ipu = bank->ipu;
+    MemoryRegion *ddr = MACHINE(ipu->machine)->ram;
+    uint64_t capacity = MIN(memory_region_size(ddr), 0x480000000ULL - S5M2_RAM_BASE);
+    const uint32_t *r = bank->regs;
+    uint32_t mode = r[0];
+    unsigned in_width = r[0x14 / 4] & 0xffff;
+    unsigned rows = r[0x14 / 4] >> 16;
+    unsigned out_width = r[0x38 / 4] & 0xffff;
+    unsigned in_pitch = r[0x18 / 4], out_pitch = r[0x3c / 4];
+    unsigned in_bytes = DIV_ROUND_UP(in_width, 3) * 4;
+    unsigned out_bytes = DIV_ROUND_UP(out_width, 3) * 4;
+    unsigned complete = in_width / 3;
+    bool chroma = mode == 0x50080033;
+    uint64_t source = s5m2_dce_address(r, r[0x10 / 4]) - S5M2_RAM_BASE;
+    uint64_t dest = s5m2_dce_address(r, r[0x34 / 4]) - S5M2_RAM_BASE;
+    uint64_t input_span, output_span;
+    uint8_t *ram;
+
+    /* Identity lens mode for the still path. Keep 10-bit samples packed and
+     * replicate the final luma sample or chroma pair across the right edge. */
+    if (!ipu->identity || (mode != 0x50080003 && !chroma) ||
+        r[DCE_WORK_BANK / 4] != 0 || !rows || !in_width ||
+        ((source | dest | in_pitch | out_pitch) & 15) ||
+        (in_width & 1) || out_width != in_width + 4 ||
+        (r[0x38 / 4] >> 16) != rows ||
+        in_bytes > in_pitch || out_bytes > out_pitch) {
+        return false;
+    }
+    input_span = (uint64_t)(rows - 1) * in_pitch + in_bytes;
+    output_span = (uint64_t)(rows - 1) * out_pitch + out_bytes;
+    if (input_span > capacity || output_span > capacity ||
+        source > capacity - input_span || dest > capacity - output_span ||
+        (source < dest + output_span && dest < source + input_span)) {
+        return false;
+    }
+
+    ram = memory_region_get_ram_ptr(ddr);
+    for (unsigned row = 0; row < rows; row++) {
+        const uint8_t *input = ram + source + (uint64_t)row * in_pitch;
+        uint8_t *output = ram + dest + (uint64_t)row * out_pitch;
+
+        memcpy(output, input, complete * 4);
+        for (unsigned word = complete; word < out_bytes / 4; word++) {
+            uint32_t packed = 0;
+
+            for (unsigned lane = 0; lane < 3 && word * 3 + lane < out_width;
+                 lane++) {
+                unsigned col = word * 3 + lane;
+                unsigned input_col = col;
+
+                if (col >= in_width) {
+                    input_col = in_width - (chroma ? 2 - (col & 1) : 1);
+                }
+                packed |= s5m2_packed10_sample(input, input_col) << (lane * 10);
+            }
+            stl_le_p(output + word * 4, packed);
+        }
+    }
+    memory_region_set_dirty(ddr, dest, output_span);
+    return true;
+}
+
+static void s5m2_ipu_reset(void *opaque)
+{
+    S5M2IpuRegisters *bank = opaque;
+    S5M2Ipu *ipu = bank->ipu;
+
+    memset(bank->regs, 0, bank->size);
+    if (bank != &ipu->wrapper) {
+        unsigned core = bank - ipu->core;
+
+        ipu->busy &= ~(3u << (DCE_FIRST_IDLE + 2 * core));
+        ipu->wrapper.regs[IPU_INT_STATUS / 4] &=
+            ~(3u << (DCE_FIRST_DONE + 2 * core));
+    }
+    s5m2_ipu_irq(ipu);
+}
+
+static uint64_t s5m2_ipu_read(void *opaque, hwaddr offset, unsigned size)
+{
+    S5M2IpuRegisters *bank = opaque;
+    S5M2Ipu *ipu = bank->ipu;
+
+    if (bank == &ipu->wrapper && offset == IPU_DCE_IDLE) {
+        return DCE_IDLE_MASK & ~ipu->busy;
+    }
+    return offset == bank->version_offset ? bank->version : bank->regs[offset / 4];
+}
+
+static void s5m2_ipu_write(void *opaque, hwaddr offset, uint64_t value,
+                           unsigned size)
+{
+    S5M2IpuRegisters *bank = opaque;
+    S5M2Ipu *ipu = bank->ipu;
+    bool wrapper = bank == &ipu->wrapper;
+
+    if (offset == bank->reset_offset) {
+        if (value & 1) {
+            s5m2_ipu_reset(bank);
+        }
+    } else if (wrapper && offset == IPU_INT_CLEAR) {
+        bank->regs[IPU_INT_STATUS / 4] &= ~value;
+        s5m2_ipu_irq(ipu);
+    } else if (wrapper && offset == IPU_INT_ENABLE) {
+        bank->regs[IPU_INT_ENABLE / 4] = value;
+        s5m2_ipu_irq(ipu);
+    } else if (!wrapper && (offset == DCE_RUN || offset == DCE_GRID_RUN)) {
+        unsigned core = bank - ipu->core;
+        unsigned task = offset == DCE_GRID_RUN;
+        uint32_t busy = BIT(DCE_FIRST_IDLE + 2 * core + task);
+        bool start = (value & 1) && !(bank->regs[offset / 4] & 1);
+
+        bank->regs[offset / 4] = value;
+        if (!(value & 1)) {
+            ipu->busy &= ~busy;
+        }
+        if (start) {
+            ipu->busy |= busy;
+            if (!task && s5m2_dce_process(bank)) {
+                ipu->busy &= ~busy;
+                ipu->wrapper.regs[IPU_INT_STATUS / 4] |=
+                    BIT(DCE_FIRST_DONE + 2 * core);
+                s5m2_ipu_irq(ipu);
+            }
+        }
+    } else if (offset != bank->version_offset &&
+               !(wrapper && (offset == IPU_INT_STATUS || offset == IPU_DCE_IDLE))) {
+        bank->regs[offset / 4] = value;
+    }
+}
+
+static const MemoryRegionOps s5m2_ipu_ops = {
+    .read = s5m2_ipu_read,
+    .write = s5m2_ipu_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 8 },
+    .impl = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+static void s5m2_create_ipu_bank(S5M2MachineState *s, MemoryRegion *sysmem,
+                                S5M2IpuRegisters *bank, hwaddr base,
+                                const char *name)
+{
+    bank->ipu = &s->ipu;
+    bank->regs = g_malloc0(bank->size);
+    memory_region_init_io(&bank->mmio, OBJECT(s), &s5m2_ipu_ops, bank, name,
+                          bank->size);
+    memory_region_add_subregion(sysmem, base, &bank->mmio);
+    qemu_register_reset(s5m2_ipu_reset, bank);
+}
+
+static void s5m2_create_ipu(S5M2MachineState *s, MemoryRegion *sysmem)
+{
+    S5M2Ipu *ipu = &s->ipu;
+
+    ipu->machine = s;
+    ipu->identity = g_strcmp0(getenv("S5M2_DCE_IDENTITY"), "1") == 0;
+    ipu->wrapper.size = 0x1000;
+    ipu->wrapper.version_offset = 0x0c;
+    ipu->wrapper.version = 0x310;
+    ipu->wrapper.reset_offset = 0x24;
+    s5m2_create_ipu_bank(s, sysmem, &ipu->wrapper, 0x1e800000, "s5m2.ipu");
+    for (unsigned core = 0; core < ARRAY_SIZE(ipu->core); core++) {
+        S5M2IpuRegisters *bank = &ipu->core[core];
+
+        bank->size = 0x20100;
+        bank->version_offset = 0x20000;
+        bank->version = 0x320;
+        bank->reset_offset = 0x20004;
+        s5m2_create_ipu_bank(s, sysmem, bank, 0x1e940000 + core * 0x40000,
+                             "s5m2.dce");
+    }
 }
 
 static void s5m2_create_rsz(S5M2MachineState *s, MemoryRegion *sysmem)
@@ -4684,6 +6997,7 @@ static void s5m2_create_rsz(S5M2MachineState *s, MemoryRegion *sysmem)
         { "s5m2.rsz-input",  0x16421000, 3 },
         { "s5m2.rsz-output", 0x16422000, 5 },
         { "s5m2.rsz-core",   0x16423000, 5 },
+        { "s5m2.rsz-blend",  0x1642c000, 1 },
     };
 
     s->rsz_irq = qemu_allocate_irq(s5m2_rtos_peripheral_irq, s,
@@ -4700,6 +7014,114 @@ static void s5m2_create_rsz(S5M2MachineState *s, MemoryRegion *sysmem)
         memory_region_add_subregion(sysmem, banks[i].base, &bank->mmio);
         qemu_register_reset(s5m2_rsz_reset, bank);
     }
+}
+
+static void s5m2_sro_load_output(S5M2MachineState *s)
+{
+    for (unsigned i = 0; i < ARRAY_SIZE(s5m2_sro_windows); i++) {
+        const S5M2SroRawWindow *window = &s5m2_sro_windows[i];
+        const char *path = getenv(window->output_env);
+        unsigned expected_size = window->write_width * 4 * S5M2_SRO_OUTPUT_LINES *
+                                 S5M2_SRO_RAW_CHANNELS;
+        struct stat st;
+        char *pixels = NULL;
+        gsize size;
+
+        if (!path) {
+            continue;
+        }
+        if (!s->sensor_write.frame || stat(path, &st) < 0 ||
+            !S_ISREG(st.st_mode) || st.st_size != expected_size ||
+            !g_file_get_contents(path, &pixels, &size, NULL) || size != expected_size) {
+            error_report("s5m2: %s requires a paired SEN RAW input and "
+                         "a %u-byte output file: %s", window->output_env,
+                         expected_size, path);
+            g_free(pixels);
+            continue;
+        }
+        s->sro_output[i] = (uint8_t *)pixels;
+    }
+}
+
+/* V3.7 waits for each unit's idle state before handing a slot back to
+ * the ISP front end, including on a board with no injected frame data. */
+static void s5m2_create_isp_pipeline(S5M2MachineState *s, MemoryRegion *sysmem)
+{
+    /* SEN.SDC[0..13] and SEN.AFPB[0..3] share this single aperture. */
+    static const unsigned sen_filters[] = {
+        0x0000, 0x0800, 0x1000, 0x1800, 0x2000, 0x2800, 0x3000,
+        0x3800, 0x4000, 0x4800, 0x5000, 0x5800, 0x6000, 0x6800,
+        0x7000, 0x7100, 0x7200, 0x7300,
+    };
+    static const unsigned b2r[] = { 0x004, 0x800, 0xa80, 0xc00 };
+    /* ce_imgpipe_b2b_wait_stop_all checks these on each pipe. */
+    static const unsigned b2b[] = {
+        0x0200, 0x0300, 0x0800, 0x1000, 0x1200, 0x1400, 0x1800,
+        0x1900, 0x1c00, 0x2700, 0x2800, 0x2c00, 0x2d00, 0x2f00,
+        0x3000, 0x3600, 0x3700,
+    };
+    static const unsigned sro[] = {
+        /* SRO stop checks depend on the configured container links. */
+        S5M2_SRO_PG_BASE,
+        0x0400, 0x1000, 0x1800, 0x2000, 0x2400, 0x2800, 0x2900,
+        0x2b00, 0x2c00, 0x2e00, 0x2f00, 0x3000, 0x3400, 0x3800,
+        0x3c00, 0x3d00, /* IM_PRO_SRO_P2M_Get_Trg channels 0 and 1 */
+        0x3e00, 0x3f00, 0x4000, 0x4100, 0x4200, 0x4300, 0x4400,
+        0x4500, 0x4600, 0x4700, 0x4800, 0x4900, 0x4a00, 0x4b00,
+        0x4c00, 0x4d00, 0x4e00, 0x4f00, 0x5000, 0x5100,
+    };
+
+    s5m2_create_isp_triggers(s, &s->sen_filters, sysmem,
+                             "s5m2.sen-filters", 0x16007800, 0x7400, false,
+                             sen_filters, ARRAY_SIZE(sen_filters));
+    memory_region_init_io(&s->tdnr.mmio, OBJECT(s), &s5m2_tdnr_ops,
+                          &s->tdnr, "s5m2.tdnr",
+                          (S5M2_ISP_PIPES + 1) * S5M2_TDNR_STRIDE);
+    memory_region_add_subregion(sysmem, 0x162c0000, &s->tdnr.mmio);
+    s5m2_tdnr_load_frames(s, sysmem);
+    qemu_register_reset(s5m2_tdnr_reset, &s->tdnr);
+    s->ltm.machine = s;
+    memory_region_init_io(&s->ltm.mmio, OBJECT(s), &s5m2_ltm_ops, &s->ltm,
+                          "s5m2.ltm", (S5M2_ISP_PIPES + 1) * S5M2_LTM_STRIDE);
+    memory_region_add_subregion(sysmem, 0x16240000, &s->ltm.mmio);
+    s5m2_ltm_load_frame(s, sysmem);
+    qemu_register_reset(s5m2_ltm_reset, &s->ltm);
+    s5m2_create_isp_triggers(s, &s->b2r, sysmem, "s5m2.b2r",
+                             0x16220000, 0x1000, true,
+                             b2r, ARRAY_SIZE(b2r));
+    s->b2r.layout = ISP_TRG_B2R;
+    s5m2_create_isp_triggers(s, &s->b2b, sysmem, "s5m2.b2b",
+                             0x16200000, 0x8000, true,
+                             b2b, ARRAY_SIZE(b2b));
+    s->sro.sro_machine = s;
+    s5m2_sro_load_output(s);
+    s5m2_create_isp_triggers(s, &s->sro, sysmem, "s5m2.sro",
+                             0x16100000, 0x8000, true,
+                             sro, ARRAY_SIZE(sro));
+    for (unsigned pipe = 0; pipe < ARRAY_SIZE(s->r2y); pipe++) {
+        S5M2R2y *r2y = &s->r2y[pipe];
+
+        r2y->machine = s;
+        r2y->pipe = pipe;
+        memory_region_init_io(&r2y->mmio, OBJECT(s), &s5m2_r2y_ops, r2y,
+                              "s5m2.r2y", sizeof(r2y->regs));
+        memory_region_add_subregion(sysmem, 0x16300000 + pipe * 0x80000,
+                                    &r2y->mmio);
+        qemu_register_reset(s5m2_r2y_reset, r2y);
+    }
+    s->cnr.machine = s;
+    memory_region_init_io(&s->cnr.mmio, OBJECT(s), &s5m2_cnr_ops, &s->cnr,
+                          "s5m2.cnr-offline", sizeof(s->cnr.regs));
+    memory_region_add_subregion(sysmem, 0x16401000, &s->cnr.mmio);
+    qemu_register_reset(s5m2_cnr_reset, &s->cnr);
+
+    s->stu.machine = s;
+    s->stu.grid_dir = getenv("S5M2_LDCHA_GRIDS");
+    memory_region_init_io(&s->stu.mmio, OBJECT(s), &s5m2_stu_ops, &s->stu,
+                          "s5m2.stu", sizeof(s->stu.regs));
+    memory_region_add_subregion(sysmem, 0x17160000, &s->stu.mmio);
+    qemu_register_reset(s5m2_stu_reset, &s->stu);
+    s5m2_create_ipu(s, sysmem);
 }
 
 static void s5m2_create_sensor_banks(S5M2MachineState *s, MemoryRegion *sysmem)
@@ -4723,15 +7145,42 @@ static void s5m2_create_sensor_banks(S5M2MachineState *s, MemoryRegion *sysmem)
     S5M2SensorTiming *timing = &s->sensor_timing;
 
     if (getenv("S5M2_SENSOR_SYNC")) {
+        S5M2SsgCounter *counter = &s->ssg_counter;
+
+        counter->irq = qemu_allocate_irq(s5m2_rtos_peripheral_irq, s,
+                                         S5M2_SSG_COUNTER_INTID - S5M2_GIC_INTERNAL);
+        timer_init_ns(&counter->timer, QEMU_CLOCK_VIRTUAL,
+                      s5m2_ssg_counter_expire, counter);
+        qemu_register_reset(s5m2_ssg_counter_reset, counter);
+
+        s5m2_create_sensor_rx(&s->sensor_rx, OBJECT(s), sysmem,
+                              s5m2_sensor_link_changed, timing);
+        s5m2_image_spi_init(&s->image_spi, OBJECT(s), sysmem, MACHINE(s)->ram,
+                            qemu_allocate_irq(s5m2_rtos_peripheral_irq, s, 289),
+                            qemu_allocate_irq(s5m2_rtos_peripheral_irq, s, 323));
         timing->machine = s;
-        timer_init_ns(&timing->frame, QEMU_CLOCK_VIRTUAL,
-                      s5m2_sensor_frame, s);
+        timing->invert_sg_test = getenv("S5M2_TEST_SG_INVERT") != NULL;
         for (unsigned i = 0; i < ARRAY_SIZE(timing->vmi); i++) {
             S5M2VmiCompare *cmp = &timing->vmi[i];
 
             cmp->timing = timing;
             cmp->flag = BIT(4 * i);
             timer_init_ns(&cmp->event, QEMU_CLOCK_VIRTUAL, s5m2_vmi_match, cmp);
+        }
+        for (unsigned i = 0; i < ARRAY_SIZE(timing->sg); i++) {
+            S5M2SgSignal *sg = &timing->sg[i];
+
+            sg->timing = timing;
+            sg->channel = i;
+            timer_init_ns(&sg->frame, QEMU_CLOCK_VIRTUAL, s5m2_sensor_frame, sg);
+            for (unsigned n = 0; n < ARRAY_SIZE(sg->edges); n++) {
+                S5M2SgEdge *edge = &sg->edges[n];
+
+                edge->timing = timing;
+                edge->channel = i;
+                timer_init_ns(&edge->event, QEMU_CLOCK_VIRTUAL,
+                              s5m2_sg_edge, edge);
+            }
         }
         timing->irq = qdev_get_gpio_in(DEVICE(&s->gic),
                                       S5M2_SG_VD_INTID - S5M2_GIC_INTERNAL);
@@ -4754,19 +7203,31 @@ static void s5m2_create_sensor_banks(S5M2MachineState *s, MemoryRegion *sysmem)
     }
 }
 
+static const char s5m2_v37_app_sha256[] =
+    "674d5c8fe928b413655d4014e9f62bd4fdaa32c8dc6746c7ffa5c6c1b2a2c622";
+
+static void s5m2_write_rtos_descriptor(S5M2MachineState *s, size_t offset,
+                                      uint32_t unpacked, uint32_t packed)
+{
+    uint8_t *descriptor = memory_region_get_ram_ptr(&s->lowram);
+
+    descriptor += offset;
+    stl_le_p(descriptor, unpacked);
+    stl_le_p(descriptor + 4, packed);
+    descriptor[8] = 0; /* The RTOS must decompress the payload. */
+}
+
 static void s5m2_stage_rtos_payload(S5M2MachineState *s, const char *path,
                                     bool raw_block)
 {
     MachineState *machine = MACHINE(s);
-    uint8_t *descriptor = memory_region_get_ram_ptr(&s->lowram);
     const uint8_t *payload;
     g_autofree char *checksum = NULL;
     FILE *input;
     size_t size = S5M2_PAYLOAD_SIZE;
     size_t unpacked_size = S5M2_PAYLOAD_UNPACKED_SIZE;
     size_t descriptor_offset = S5M2_PAYLOAD_DESCRIPTOR;
-    const char *stock_hash =
-        "674d5c8fe928b413655d4014e9f62bd4fdaa32c8dc6746c7ffa5c6c1b2a2c622";
+    const char *stock_hash = s5m2_v37_app_sha256;
     long offset = 0;
 
     input = fopen(path, "rb");
@@ -4834,10 +7295,7 @@ static void s5m2_stage_rtos_payload(S5M2MachineState *s, const char *path,
 
     memory_region_add_subregion_overlap(get_system_memory(), S5M2_PAYLOAD_SOURCE,
                                         &s->rtos_payload, 1);
-    descriptor += descriptor_offset;
-    stl_le_p(descriptor, unpacked_size);
-    stl_le_p(descriptor + 4, size);
-    descriptor[8] = 0; /* The RTOS must decompress the payload. */
+    s5m2_write_rtos_descriptor(s, descriptor_offset, unpacked_size, size);
     info_report("s5m2: staged RTOS LZ4 payload from %s", path);
     if (raw_block) {
         info_report("s5m2: custom RTOS block SHA-256 %s", checksum);
@@ -4877,8 +7335,23 @@ static const MemoryRegionOps s5m2_lens_gpio_ops = {
 static uint64_t s5m2_doorbell_read(void *opaque, hwaddr off, unsigned size)
 {
     S5M2MachineState *ms = opaque;
+    S5M2SsgCounter *counter = &ms->ssg_counter;
     uint64_t v = 0;
 
+    if (counter->irq && size == 4) {
+        switch (off) {
+        case S5M2_SSG_COUNTER_ENABLE:
+            return counter->enable;
+        case S5M2_SSG_COUNTER_STATUS:
+            return counter->status;
+        case S5M2_SSG_COUNTER_LIMIT:
+            return counter->limit;
+        case S5M2_SSG_COUNTER_TRIGGER:
+            return counter->running ? 3 : 0;
+        case S5M2_SSG_COUNTER_CLEAR:
+            return 0;
+        }
+    }
     memcpy(&v, s5m2_doorbell_ram + off, size);
     if (ms->camera_key_inputs) {
         switch (off) {
@@ -4936,16 +7409,21 @@ static uint64_t s5m2_doorbell_read(void *opaque, hwaddr off, unsigned size)
         (off - S5M2_SSG_DELAY_TRIGGER) % S5M2_SSG_DELAY_STRIDE == 0) {
         return s5m2_ssg_trigger_state(v);
     }
-    return v;
+    return s5m2_shutter_gpio_read(&ms->shutter, off, v, size);
 }
 
 static void s5m2_doorbell_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
 {
     S5M2MachineState *ms = opaque;
 
+    if (ms->ssg_counter.irq && size == 4 &&
+        s5m2_ssg_counter_write(&ms->ssg_counter, off, val)) {
+        return;
+    }
+    s5m2_shutter_gpio_write(&ms->shutter, off, val, size);
     memcpy(s5m2_doorbell_ram + off, &val, size);
 
-    if (off == S5M2_DOORBELL_OFF && (val & 1) && ms) {
+    if (off == S5M2_DOORBELL_OFF && (val & 1) && ms && !ms->loader1_board) {
         /* 第 164 轮：真实 DTB 里 ipcu 通道用的中断是 SPI 25/26
          *   snrtos0@6 interrupts = <0 0x19 4>  -> SPI 25
          *   snrtos0@7 interrupts = <0 0x1a 4>  -> SPI 26
@@ -4969,7 +7447,7 @@ static void s5m2_doorbell_write(void *opaque, hwaddr off, uint64_t val, unsigned
         }
     }
 
-    if (off == S5M2_DOORBELL_OFF && (val & 1) && ms && ms->parent_obj.ram) {
+    if (off == S5M2_DOORBELL_OFF && (val & 1) && ms && !ms->loader1_board && ms->parent_obj.ram) {
         char *r = (char *)memory_region_get_ram_ptr(ms->parent_obj.ram);
         if (S5M2_RTOS_WAITFLAG >= S5M2_RAM_BASE &&
             S5M2_RTOS_WAITFLAG < S5M2_RAM_BASE + S5M2_RAM_SIZE) {
@@ -5045,7 +7523,8 @@ static void s5m2_create_gic(S5M2MachineState *s, MemoryRegion *sysmem)
     qdev_prop_set_uint32(gicdev, "num-cpu", machine->smp.cpus);
     qdev_prop_set_uint32(gicdev, "num-irq", S5M2_NUM_IRQ);
     qdev_prop_set_uint32(gicdev, "revision", 3);
-    qdev_prop_set_bit(gicdev, "has-security-extensions", false);
+    qdev_prop_set_bit(gicdev, "has-security-extensions", s->loader1_board);
+    qdev_prop_set_bit(gicdev, "ns-sgi1r-group1s", s->loader1_board);
     redist = qlist_new();
     qlist_append_int(redist, machine->smp.cpus);
     qdev_prop_set_array(gicdev, "redist-region-count", redist);
@@ -5239,23 +7718,25 @@ static void s5m2_irq_inject_cb(void *opaque)
 static void s5m2_fw_trace_cb(void *opaque)
 {
     S5M2MachineState *s = opaque;
+    /* Loader1 installs the stock VA-to-DDR mapping in the RTOS page tables. */
+    hwaddr offset = s->loader1_board ? S5M2_RTOS_VA_OFFSET : 0;
     uint64_t ctl = 0;
     uint16_t flags = cpu_to_le16(s->fw_trace_flags);
 
-    address_space_read(&address_space_memory, S5M2_TRACE_CTL_PTR,
+    address_space_read(&address_space_memory, S5M2_TRACE_CTL_PTR + offset,
                        MEMTXATTRS_UNSPECIFIED, &ctl, sizeof(ctl));
     if (ctl >= S5M2_RTOS_HIRAM &&
         ctl < S5M2_RTOS_HIRAM + S5M2_RTOS_HIRAM_SIZE) {
-        address_space_write(&address_space_memory, ctl, MEMTXATTRS_UNSPECIFIED,
+        address_space_write(&address_space_memory, ctl + offset, MEMTXATTRS_UNSPECIFIED,
                             &flags, sizeof(flags));
     }
-    address_space_read(&address_space_memory, S5M2_TRACE_CONSOLE_PTR,
+    address_space_read(&address_space_memory, S5M2_TRACE_CONSOLE_PTR + offset,
                        MEMTXATTRS_UNSPECIFIED, &ctl, sizeof(ctl));
     if (ctl >= S5M2_RTOS_HIRAM &&
         ctl < S5M2_RTOS_HIRAM + S5M2_RTOS_HIRAM_SIZE) {
         uint8_t one = 1;
 
-        address_space_write(&address_space_memory, ctl, MEMTXATTRS_UNSPECIFIED,
+        address_space_write(&address_space_memory, ctl + offset, MEMTXATTRS_UNSPECIFIED,
                             &one, sizeof(one));
     }
     if (++s->fw_trace_rounds < 600) {
@@ -5278,10 +7759,177 @@ static void s5m2_add_ram_tail(MachineState *machine, MemoryRegion *region,
     }
 }
 
+/* Apply the same virtual board compatibility adjustments to either source. */
+static void s5m2_rtos_boot_fixups(MachineState *machine)
+{
+    uint8_t *ram = memory_region_get_ram_ptr(machine->ram);
+    uint8_t *base = ram + (S5M2_RTOS_BASE - S5M2_RAM_BASE);
+
+    if (getenv("S5M2_RTOS_NOPSTART")) {
+        stl_le_p(base + 0x10, 0xD503201F);
+        info_report("s5m2: RTOS 0x40F926010 -> nop");
+    }
+    if (getenv("S5M2_RTOS_L2FIX")) {
+        uint8_t *alias = NULL;
+
+        if (getenv("S5M2_RTOS_HIRAM")) {
+            alias = (uint8_t *)memory_region_get_ram_ptr(&s5m2_hiram)
+                    + (S5M2_RTOS_VAHI - S5M2_RTOS_HIRAM);
+        }
+        if (getenv("S5M2_RTOS_NOSHALT")) {
+            stl_le_p(base + 0x11fd0, 0xD503201F);
+            if (alias) {
+                stl_le_p(alias + 0x11fd0, 0xD503201F);
+            }
+        }
+
+        /* Clear UXN without changing the descriptor type. */
+        stl_le_p(base + 0x32c, 0xF2E00004);
+        stl_le_p(base + 0x364, 0xF2E00004);
+        if (alias) {
+            stl_le_p(alias + 0x32c, 0xF2E00004);
+            stl_le_p(alias + 0x364, 0xF2E00004);
+        }
+        info_report("s5m2: RTOS L2 descriptor UXN cleared");
+    }
+}
+
+static void s5m2_sd_start_linux(CPUState *cpu, run_on_cpu_data data)
+{
+    S5M2MachineState *s = data.host_ptr;
+
+    /* The SD stage parked on this CPU. Restore the regular Linux boot ABI
+     * within the CPU's own execution context. */
+    cpu_reset(cpu);
+    arm_emulate_firmware_reset(cpu, 2);
+    cpu_set_pc(cpu, s->boot.loader_start);
+    arm_rebuild_hflags(&ARM_CPU(cpu)->env);
+    ARM_CPU(cpu)->power_state = PSCI_ON;
+    cpu->halted = 0;
+    timer_mod(s->sd_rtos_start,
+              qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + s->rtos_delay_ms);
+    info_report("s5m2: SD loaded both RTOS components; starting Linux and scheduling RTOS cores");
+}
+
+static bool s5m2_sd_digest_matches(const uint8_t *bytes, size_t size,
+                                  const uint8_t *expected)
+{
+    GChecksum *checksum = g_checksum_new(G_CHECKSUM_SHA256);
+    uint8_t digest[32];
+    size_t digest_size = sizeof(digest);
+    bool matches;
+
+    g_checksum_update(checksum, bytes, size);
+    g_checksum_get_digest(checksum, digest, &digest_size);
+    matches = !memcmp(digest, expected, sizeof(digest));
+    g_checksum_free(checksum);
+    return matches;
+}
+
+/* The guest has already read the entire R.BIN through the emulated SD slot.
+ * Inflate its runtime-media image into the existing NAND device's backing. */
+static size_t s5m2_open_sd_bundle(S5M2MachineState *s, const uint8_t *bundle,
+                                 const uint8_t *base, const uint8_t *app)
+{
+    uint32_t total = ldl_le_p(bundle + 8);
+    uint32_t base_size = ldl_le_p(bundle + 12);
+    uint32_t app_size = ldl_le_p(bundle + 16);
+    uint32_t nand_size = ldl_le_p(bundle + 20);
+    const uint8_t *packed_nand;
+    g_autofree uint8_t *nand = NULL;
+    uLongf size = S5M2_NAND_RAW_SIZE;
+    uLong input_size = nand_size;
+
+    if (memcmp(bundle, "S5RTOS01", 8) || total > S5M2_SD_BUNDLE_LIMIT ||
+        base_size != S5M2_RTOS_V37_SIZE || !app_size ||
+        app_size > S5M2_PAYLOAD_MAX_SIZE || !nand_size ||
+        S5M2_SD_BUNDLE_HEADER + (uint64_t)base_size + app_size + nand_size != total) {
+        error_report("s5m2: invalid full SD RTOS bundle header");
+        return 0;
+    }
+    if (!s5m2_sd_digest_matches(base, base_size, bundle + 24) ||
+        !s5m2_sd_digest_matches(app, app_size, bundle + 56)) {
+        error_report("s5m2: full SD RTOS bundle code digest mismatch");
+        return 0;
+    }
+
+    packed_nand = bundle + S5M2_SD_BUNDLE_HEADER + base_size + app_size;
+    nand = g_malloc(size);
+    if (uncompress2(nand, &size, packed_nand, &input_size) != Z_OK ||
+        size != S5M2_NAND_RAW_SIZE || input_size != nand_size ||
+        !s5m2_sd_digest_matches(nand, size, bundle + 88)) {
+        error_report("s5m2: full SD RTOS bundle runtime image mismatch");
+        return 0;
+    }
+    s->nand_raw = g_steal_pointer(&nand);
+    s->nand_from_sd = true;
+    s->nand_close.notify = s5m2_close_nand;
+    qemu_add_exit_notifier(&s->nand_close);
+    info_report("s5m2: full SD RTOS bundle verified (%u bytes); loaded %lu bytes of runtime NAND from SD",
+                total, (unsigned long)size);
+    return app_size;
+}
+
+static void s5m2_sd_boot_poll(void *opaque)
+{
+    S5M2MachineState *s = opaque;
+    MachineState *machine = MACHINE(s);
+    uint8_t *mailbox = memory_region_get_ram_ptr(&s5m2_lodram1);
+    uint8_t *ram = memory_region_get_ram_ptr(machine->ram);
+    uint8_t *base = ram + (S5M2_RTOS_BASE - S5M2_RAM_BASE);
+    uint8_t *app = ram + (S5M2_PAYLOAD_SOURCE - S5M2_RAM_BASE);
+    g_autofree char *base_hash = NULL;
+    g_autofree char *app_hash = NULL;
+    size_t app_size = S5M2_PAYLOAD_SIZE;
+
+    if (ldq_le_p(mailbox + S5M2_RTOS_MAILBOX - S5M2_RTOS_LODRAM1) !=
+        S5M2_RTOS_BASE) {
+        timer_mod(&s->sd_boot_poll, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 25);
+        return;
+    }
+
+    if (getenv("S5M2_RTOS_SD_BUNDLE")) {
+        const uint8_t *bundle = ram + (S5M2_SD_BUNDLE_ADDR - S5M2_RAM_BASE);
+
+        app_size = s5m2_open_sd_bundle(s, bundle, base, app);
+        if (!app_size) {
+            return;
+        }
+    }
+
+    base_hash = g_compute_checksum_for_data(G_CHECKSUM_SHA256,
+                                            base, S5M2_RTOS_V37_SIZE);
+    app_hash = g_compute_checksum_for_data(G_CHECKSUM_SHA256, app, app_size);
+    if (!s->nand_from_sd &&
+        (strcmp(base_hash, "af6889c46fa6000748c09919c64e022d54fb1adf5f8ff33d40a722c500378601") ||
+         strcmp(app_hash, s5m2_v37_app_sha256))) {
+        error_report("s5m2: SD RTOS handoff rejected (base %s, LZ4 %s)",
+                     base_hash, app_hash);
+        return;
+    }
+    info_report("s5m2: SD base RTOS SHA-256 %s", base_hash);
+    info_report("s5m2: SD application LZ4 SHA-256 %s", app_hash);
+
+    /* The guest filled normal DRAM. Keep the same firmware-visible descriptor
+     * and early alias as the existing host-staged camera boot. */
+    memcpy((uint8_t *)memory_region_get_ram_ptr(&s5m2_hiram)
+               + (S5M2_RTOS_VAHI - S5M2_RTOS_HIRAM),
+           base, S5M2_RTOS_V37_SIZE);
+    s5m2_rtos_boot_fixups(machine);
+    s5m2_write_rtos_descriptor(s, S5M2_PAYLOAD_DESCRIPTOR,
+                              S5M2_PAYLOAD_UNPACKED_SIZE, app_size);
+    async_run_on_cpu(qemu_get_cpu(0), s5m2_sd_start_linux, RUN_ON_CPU_HOST_PTR(s));
+}
+
 static void s5m2_init(MachineState *machine)
 {
     S5M2MachineState *s = S5M2_MACHINE(machine);
     MemoryRegion *sysmem = get_system_memory();
+    const char *rtos = getenv("S5M2_RTOS");
+    bool sd_boot = getenv("S5M2_RTOS_SD_BOOT") != NULL;
+    bool sd_bundle = getenv("S5M2_RTOS_SD_BUNDLE") != NULL;
+    bool loader1_board = getenv("S5M2_LOADER1_BOARD") != NULL;
+    bool rtos_board = sd_boot || rtos || loader1_board;
     const char *rtos_payload = getenv("S5M2_RTOS_PAYLOAD");
     const char *rtos_lz4 = getenv("S5M2_RTOS_LZ4");
     const char *fw_trace = getenv("S5M2_FW_TRACE");
@@ -5289,6 +7937,7 @@ static void s5m2_init(MachineState *machine)
     const char *rtc_offset = getenv("S5M2_RTC_OFFSET");
     unsigned int sample = 840;
 
+    s->loader1_board = loader1_board;
     s->fb.lcd_plane = S5M2_RTOS_LCD_PLANE;
     if (battery_adc && (qemu_strtoui(battery_adc, NULL, 0, &sample) ||
                         sample > 0x3ff)) {
@@ -5312,7 +7961,23 @@ static void s5m2_init(MachineState *machine)
     if (rtos_lz4) {
         rtos_payload = rtos_lz4;
     }
+    bool has_payload = rtos_payload || sd_boot;
     int n;
+
+    if (sd_bundle && (!sd_boot || getenv("S5M2_NAND_RAW") ||
+                      getenv("S5M2_NAND_WRITEBACK") ||
+                      S5M2_RAM_BASE + machine->ram_size <
+                          S5M2_PAYLOAD_SOURCE + S5M2_PAYLOAD_MAX_SIZE)) {
+        error_report("s5m2: full SD RTOS bundle requires the SD boot layout without a host NAND image");
+        exit(EXIT_FAILURE);
+    }
+    if (sd_boot && (rtos || rtos_payload || !machine->kernel_filename ||
+                    machine->smp.cpus != 4 || !getenv("S5M2_BOOT_AFF3") ||
+                    S5M2_RAM_BASE + machine->ram_size <
+                        S5M2_PAYLOAD_SOURCE + S5M2_PAYLOAD_SIZE)) {
+        error_report("s5m2: SD RTOS boot requires the four-core camera boot layout and no host RTOS images");
+        exit(EXIT_FAILURE);
+    }
 
     /* sc2006a maps 4 GiB of physical DRAM. The first 55 MiB house slram
      * and boot data. Linux's 160 MiB DT node covers just its own carveout. */
@@ -5338,11 +8003,11 @@ static void s5m2_init(MachineState *machine)
                     (hwaddr)S5M2_VIDRAM_BASE, (hwaddr)S5M2_VIDRAM_SIZE);
     }
 
-    if (getenv("S5M2_RTOS") && (rtos_payload || getenv("S5M2_RTOS_HIRAM"))) {
+    if (rtos_board && (has_payload || getenv("S5M2_RTOS_HIRAM"))) {
         memory_region_init_ram(&s5m2_hiram, NULL, "s5m2.hiram",
                                S5M2_RTOS_HIRAM_SIZE, &error_fatal);
         memory_region_add_subregion(sysmem, S5M2_RTOS_HIRAM, &s5m2_hiram);
-        if (rtos_payload || getenv("S5M2_RTOS_HIRAM_ALIAS")) {
+        if (has_payload || getenv("S5M2_RTOS_HIRAM_ALIAS")) {
             static MemoryRegion ram_alias;
             hwaddr alias_base = S5M2_RAM_BASE - S5M2_RTOS_VA_OFFSET;
             uint64_t alias_size = MIN(machine->ram_size, S5M2_RTOS_HIRAM +
@@ -5421,7 +8086,7 @@ static void s5m2_init(MachineState *machine)
                            S5M2_LOWRAM_SIZE, &error_fatal);
     memory_region_add_subregion(sysmem, S5M2_LOWRAM_BASE, &s->lowram);
 
-    if (getenv("S5M2_RTOS")) {
+    if (rtos_board) {
         static MemoryRegion rtos_counter;
 
         /* The firmware polls the 64-bit free-running counter in delay loops. */
@@ -5431,8 +8096,10 @@ static void s5m2_init(MachineState *machine)
         memory_region_add_subregion_overlap(sysmem, S5M2_RTOS_COUNTER,
                                             &rtos_counter, 1);
         s5m2_create_nand_geometry(s, sysmem);
-        if (rtos_payload) {
-            s5m2_stage_rtos_payload(s, rtos_payload, rtos_lz4 != NULL);
+        if (has_payload || loader1_board) {
+            if (rtos_payload) {
+                s5m2_stage_rtos_payload(s, rtos_payload, rtos_lz4 != NULL);
+            }
             s5m2_create_bis(s, sysmem);
             s5m2_create_bis_spi(s, sysmem);
         }
@@ -5460,6 +8127,26 @@ static void s5m2_init(MachineState *machine)
                     "、0x%" HWADDR_PRIx "+0x%" HWADDR_PRIx,
                     (hwaddr)S5M2_RTOS_LODRAM1, (hwaddr)S5M2_RTOS_LODRAM1_SZ,
                     (hwaddr)S5M2_RTOS_LODRAM2, (hwaddr)S5M2_RTOS_LODRAM2_SZ);
+    }
+
+    if (getenv("S5M2_LOADER1_DDR")) {
+        s5m2_loader1_dramc_init(&s->loader1_dramc, OBJECT(s), sysmem);
+        s5m2_loader1_ddr_init(&s->loader1_ddr, OBJECT(s), sysmem);
+    }
+    if (getenv("S5M2_LOADER1_CONTROL")) {
+        s5m2_loader1_cpu_init(&s->loader1_cpu, OBJECT(s), sysmem);
+        s5m2_create_loader1_control(&s->loader1_control, OBJECT(s), sysmem);
+        memory_region_init_io(&s->clksel9_mmio, OBJECT(s), &s5m2_clksel9_ops,
+                              &s->clksel9, "s5m2.ccu-clksel9", 4);
+        memory_region_add_subregion_overlap(sysmem, 0x0d152020,
+                                            &s->clksel9_mmio, 100);
+        qemu_register_reset(s5m2_clksel9_reset, &s->clksel9);
+        s5m2_create_clock_update(&s->loader1_clock[0], OBJECT(s), sysmem,
+                                 0x0D154030, BIT(0));
+        s5m2_create_clock_update(&s->loader1_clock[1], OBJECT(s), sysmem,
+                                 0x0DFFE030, BIT(0));
+        s5m2_create_clock_update(&s->loader1_clock[2], OBJECT(s), sysmem,
+                                 0x0D153080, 7);
     }
 
     /* slram 的两块区域：rfs1 @0x4_012A0000（4 MiB 分区），rfs2 @0x4_016A0000 */
@@ -5492,7 +8179,7 @@ static void s5m2_init(MachineState *machine)
     }
 
     bool paint_test_fb = getenv("S5M2_FB_TEST") != NULL;
-    s5m2_create_fb(&s->fb, !rtos_payload || paint_test_fb, paint_test_fb);
+    s5m2_create_fb(&s->fb, (!has_payload && !loader1_board) || paint_test_fb, paint_test_fb);
 
     if (getenv("S5M2_RTOS_HANDSHAKE")) {
         static MemoryRegion hs;
@@ -5548,13 +8235,13 @@ static void s5m2_init(MachineState *machine)
     /* 有了 RTOS 镜像，就把核 1..N 交给它（真实固件就是这样：
      * Linux 只用核 0，核 1-3 跑 RTOS）。没有镜像时核 1..N 关着，等 PSCI 拉起。 */
     {
-        const char *rtos = getenv("S5M2_RTOS");
-        bool rtos_mode = rtos && *rtos;
+        bool rtos_mode = sd_boot || (rtos && *rtos);
 
         if (rtos_mode) {
             /* 先注册 reset（逆序执行 ⇒ 最后跑） */
             S5M2RtosCores *r = g_new0(S5M2RtosCores, 1);
-            if (!s5m2_load_into(machine->ram, S5M2_RTOS_BASE - S5M2_RAM_BASE,
+            if (!sd_boot &&
+                !s5m2_load_into(machine->ram, S5M2_RTOS_BASE - S5M2_RAM_BASE,
                                 "S5M2_RTOS")) {
                 error_report("s5m2: failed to load the requested RTOS into main RAM");
                 exit(EXIT_FAILURE);
@@ -5588,7 +8275,7 @@ static void s5m2_init(MachineState *machine)
                     warn_report("s5m2: 模块基址 0x%" PRIx64 " 不在 RAM 内", mbase);
                 }
             }
-            if (getenv("S5M2_RTOS_MODSTUB") && !rtos_payload) {
+            if (getenv("S5M2_RTOS_MODSTUB") && !has_payload) {
     /* 缺失模块的函数入口（由 adrp/add/br 桩扫描得到） */
     static const uint64_t mod_stubs[] = {
         0x11CA391A8ULL,
@@ -5695,7 +8382,7 @@ static void s5m2_init(MachineState *machine)
                 }
                 info_report("s5m2: 为 %d 个缺失模块函数填了合成桩（返回 0x%x，独占索引 %d）", nstub, stub_ret, stub_idx);
             }
-            if (getenv("S5M2_RTOS_HIRAM")) {
+            if (!sd_boot && getenv("S5M2_RTOS_HIRAM")) {
                 /* 偏移必须是 0x1_0F926000 - 0x1_0F000000 = 0x926000 */
                 s5m2_load_into(&s5m2_hiram, S5M2_RTOS_VAHI - S5M2_RTOS_HIRAM, "S5M2_RTOS");
                 info_report("s5m2: RTOS 镜像副本 @0x%" HWADDR_PRIx,
@@ -5746,51 +8433,14 @@ static void s5m2_init(MachineState *machine)
                 *a1 = 0xD503201FU;
                 *a2 = 0xD503201FU;
             }
-            if (getenv("S5M2_RTOS_NOPSTART")) {
-                char *ram = (char *)memory_region_get_ram_ptr(machine->ram);
-                uint32_t *p3 = (uint32_t *)(ram + (0x40F926010ULL - S5M2_RAM_BASE));
-                *p3 = 0xD503201FU;
-                info_report("s5m2: RTOS 0x40F926010 -> nop");
-            }
             if (getenv("S5M2_RTOS_FORCEPRIMARY")) {
                 char *ram = (char *)memory_region_get_ram_ptr(machine->ram);
                 uint32_t *pb = (uint32_t *)(ram + (0x40F926028ULL - S5M2_RAM_BASE));
                 *pb = 0x1400000AU;
                 info_report("s5m2: RTOS 0x40F926028 b.eq -> b（强制主核路径）");
             }
-            /* 诊断：L2 描述符修正（0x707 表描述符 -> 0x705 块描述符，并清 UXN）*/
-            if (getenv("S5M2_RTOS_L2FIX")) {
-                int k;
-                for (k = 0; k < 2; k++) {
-                    uint64_t a4 = (k == 0) ? 0x40F926328ULL : 0x40F926360ULL;
-                    uint64_t u4 = (k == 0) ? 0x40F92632CULL : 0x40F926364ULL;
-                    uint64_t a1 = (k == 0) ? 0x10F926328ULL : 0x10F926360ULL;
-                    uint64_t u1 = (k == 0) ? 0x10F92632CULL : 0x10F926364ULL;
-                    char *r4 = (char *)memory_region_get_ram_ptr(machine->ram);
-                    /* 诊断：把 0x40F937FD0 的死循环 b . 改成 nop，
-                     * 让 RTOS 继续往下走，看它下一步想做什么。 */
-                    if (getenv("S5M2_RTOS_NOSHALT")) {
-                        uint64_t h = 0x40F937FD0ULL;
-                        char *rr = (char *)memory_region_get_ram_ptr(machine->ram);
-                        *(uint32_t *)(rr + (h - S5M2_RAM_BASE)) = 0xD503201F;
-                        if (getenv("S5M2_RTOS_HIRAM")) {
-                            char *r1 = (char *)memory_region_get_ram_ptr(&s5m2_hiram);
-                            *(uint32_t *)(r1 + (0x10F937FD0ULL - S5M2_RTOS_HIRAM)) = 0xD503201F;
-                        }
-                        info_report("s5m2: RTOS 死循环 0x40F937FD0 -> nop");
-                    }
-
-                    /* 只清 UXN（movk x4,#0x00,lsl#48），保留原来的 mov x4,#0x707。
-                     * 0x707 = page 描述符（bits[1:0]=0b11），在任何层级都合法；
-                     * 改成 0x705 = block（0b01）会让 level 3 的项变成非法描述符。 */
-                    *(uint32_t *)(r4 + (u4 - S5M2_RAM_BASE)) = 0xF2E00004U;
-                    if (getenv("S5M2_RTOS_HIRAM")) {
-                        char *r1 = (char *)memory_region_get_ram_ptr(&s5m2_hiram);
-                        *(uint32_t *)(r1 + (u1 - S5M2_RTOS_HIRAM)) = 0xF2E00004U;
-                    }
-                    (void)a4; (void)a1;
-                }
-                info_report("s5m2: L2 描述符修正（0x705 块 + 清 UXN）");
+            if (!sd_boot) {
+                s5m2_rtos_boot_fixups(machine);
             }
             /* 把 trampoline 写进 RAM（核从它开始，由它设好 SP 再跳原入口） */
             memset((char *)memory_region_get_ram_ptr(machine->ram)
@@ -5808,9 +8458,16 @@ static void s5m2_init(MachineState *machine)
             {
                 int delay_ms = getenv("S5M2_RTOS_DELAY_MS")
                     ? atoi(getenv("S5M2_RTOS_DELAY_MS")) : 200;
-                timer_mod(timer_new_ms(QEMU_CLOCK_VIRTUAL, s5m2_rtos_timer, r),
-                          qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + delay_ms);
-                info_report("s5m2: RTOS 核将在 %d ms 虚拟时间后唤醒", delay_ms);
+                QEMUTimer *timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, s5m2_rtos_timer, r);
+                if (sd_boot) {
+                    s->sd_rtos_start = timer;
+                    s->rtos_delay_ms = delay_ms;
+                    timer_init_ms(&s->sd_boot_poll, QEMU_CLOCK_VIRTUAL, s5m2_sd_boot_poll, s);
+                    timer_mod(&s->sd_boot_poll, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 25);
+                } else {
+                    timer_mod(timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + delay_ms);
+                    info_report("s5m2: RTOS 核将在 %d ms 虚拟时间后唤醒", delay_ms);
+                }
             }
             info_report("s5m2: RTOS at 0x%" HWADDR_PRIx ", CPUs 1..%d start there",
                         (hwaddr)S5M2_RTOS_BASE, machine->smp.cpus - 1);
@@ -5831,6 +8488,11 @@ static void s5m2_init(MachineState *machine)
              * 期间并发跑 BSS 清零，把 Linux 的启动彻底压死（实测
              * -smp>=2 + RTOS 时 Linux 一行都打不出来）。等定时器再唤醒。 */
             if (n > 0) {
+                if (loader1_board && getenv("S5M2_LOADER1_CONTROL")) {
+                    object_property_set_int(cpuobj, "rvbar",
+                                            S5M2_LOADER1_SECONDARY_VECTOR,
+                                            &error_abort);
+                }
                 object_property_set_bool(cpuobj, "start-powered-off", true,
                                          &error_abort);
             }
@@ -5895,79 +8557,51 @@ static void s5m2_init(MachineState *machine)
         }
         timer_init_ns(&s->fw_trace_timer, QEMU_CLOCK_VIRTUAL,
                       s5m2_fw_trace_cb, s);
-        timer_mod(&s->fw_trace_timer,
-                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 5000 * 1000000LL);
-        info_report("s5m2: 固件 trace 将在 5 秒后打开");
+        /* Loader1 initializes these pointers during boot. Poll from reset
+         * to retain the first sensor and image-pipeline diagnostics. */
+        int64_t delay = s->loader1_board ? 0 : 5000 * 1000000LL;
+        timer_mod(&s->fw_trace_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + delay);
+        info_report("s5m2: firmware trace polling requested");
     }
     s5m2_create_gic(s, sysmem);
+    if (rtos_board && s->camera_key_inputs) {
+        s5m2_shutter_init(&s->shutter, OBJECT(s), sysmem, DEVICE(&s->gic));
+    }
     s5m2_create_sd_slots(s, sysmem);
-    if (getenv("S5M2_RTOS") && getenv("S5M2_NAND_CMD")) {
+    if (rtos_board && getenv("S5M2_NAND_CMD")) {
         s->nand_irq = qdev_get_gpio_in(DEVICE(&s->gic), S5M2_NAND_SPI);
     }
-    if (getenv("S5M2_RTOS")) {
+    if (rtos_board) {
         s5m2_create_sensor_banks(s, sysmem);
+        s5m2_create_sensor_p2m(&s->sensor_p2m, OBJECT(s), sysmem);
+        s5m2_create_sensor_write(s, sysmem);
+        s5m2_create_isp_pipeline(s, sysmem);
+        /* IEFW writes and verifies its 256-word SRAM through this aperture. */
+        memory_region_init_ram(&s->iefw_sram, NULL, "s5m2.iefw-sram",
+                               0x400, &error_fatal);
+        memory_region_add_subregion(sysmem, 0x0e200400, &s->iefw_sram);
+        memory_region_init_io(&s->zoom_ports.mmio, OBJECT(s), &s5m2_zoom_port_ops,
+                              &s->zoom_ports, "s5m2.zoom-write-ports",
+                              sizeof(s->zoom_ports.enabled));
+        memory_region_add_subregion(sysmem, 0x17298090, &s->zoom_ports.mmio);
+        qemu_register_reset(s5m2_zoom_ports_reset, &s->zoom_ports);
+        /* A V3.7 still request resets category 0 buffers 0..7 and programs
+         * multiple independent slots. Live view also uses category 1. */
+        s5m2_create_br(s, &s->buffer_reader0, sysmem, "s5m2.addrconv-br0",
+                       0x16641000, 8);
+        s5m2_create_br(s, &s->buffer_reader1, sysmem, "s5m2.addrconv-br1",
+                       0x16649000, S5M2_BR_BUFFERS);
+        /* SRO configures the still RAW input through category 2. */
+        s5m2_create_br(s, &s->buffer_reader2, sysmem, "s5m2.addrconv-br2",
+                       0x16651000, S5M2_BR_BUFFERS);
+        s5m2_create_sro_buffer_descriptors(s, sysmem, 0x16651000);
         if (getenv("S5M2_ISP_EXPERIMENTAL")) {
-            /* SEN.SDC[0..13] and SEN.AFPB[0..3] share this single aperture. */
-            static const unsigned sen_filters[] = {
-                0x0000, 0x0800, 0x1000, 0x1800, 0x2000, 0x2800, 0x3000,
-                0x3800, 0x4000, 0x4800, 0x5000, 0x5800, 0x6000, 0x6800,
-                0x7000, 0x7100, 0x7200, 0x7300,
-            };
-            static const unsigned ltm[] = { 0x008, 0x408, 0x808 };
-            static const unsigned b2r[] = { 0x004, 0x800, 0xa80, 0xc00 };
-            /* ce_imgpipe_b2b_wait_stop_all checks these on each pipe. */
-            static const unsigned b2b[] = {
-                0x0200, 0x0300, 0x0800, 0x1000, 0x1200, 0x1400, 0x1800,
-                0x1900, 0x1c00, 0x2700, 0x2800, 0x2c00, 0x2d00, 0x2f00,
-                0x3000, 0x3600, 0x3700,
-            };
-            static const unsigned sro[] = {
-                /* SRO stop checks depend on the configured container links. */
-                0x0400, 0x1000, 0x1800, 0x2000, 0x2400, 0x2800, 0x2900,
-                0x2b00, 0x2c00, 0x2e00, 0x2f00, 0x3000, 0x3400, 0x3800,
-                0x3e00, 0x3f00, 0x4000, 0x4100, 0x4200, 0x4300, 0x4400,
-                0x4500, 0x4600, 0x4700, 0x4800, 0x4900, 0x4a00, 0x4b00,
-                0x4c00, 0x4d00, 0x4e00, 0x4f00, 0x5000, 0x5100,
-            };
-
-            /* IEFW writes and verifies its 256-word SRAM through this aperture. */
-            memory_region_init_ram(&s->iefw_sram, NULL, "s5m2.iefw-sram",
-                                   0x400, &error_fatal);
-            memory_region_add_subregion(sysmem, 0x0e200400, &s->iefw_sram);
-            memory_region_init_io(&s->zoom_ports.mmio, OBJECT(s), &s5m2_zoom_port_ops,
-                                  &s->zoom_ports, "s5m2.zoom-write-ports",
-                                  sizeof(s->zoom_ports.enabled));
-            memory_region_add_subregion(sysmem, 0x17298090, &s->zoom_ports.mmio);
-            qemu_register_reset(s5m2_zoom_ports_reset, &s->zoom_ports);
-            s5m2_create_stat(s, sysmem);
-            s5m2_create_sensor_write(s, sysmem);
-            s5m2_create_isp_triggers(s, &s->sen_filters, sysmem,
-                                     "s5m2.sen-filters", 0x16007800, 0x7400, false,
-                                     sen_filters, ARRAY_SIZE(sen_filters));
-            s5m2_create_br(s, &s->buffer_reader1, sysmem, "s5m2.addrconv-br1",
-                           0x16649000, S5M2_BR_BUFFERS * S5M2_BR_STRIDE);
+            s5m2_stat_init(&s->statistics, OBJECT(s), sysmem, machine->ram,
+                           qemu_allocate_irq(s5m2_rtos_peripheral_irq, s,
+                                             S5M2_STAT_INTID - S5M2_GIC_INTERNAL));
             /* V3.7 uses category 9 buffer 0 in the still-image path. */
             s5m2_create_br(s, &s->buffer_reader9, sysmem, "s5m2.addrconv-br9",
-                           0x16689000, sizeof(s->buffer_reader9.regs[0]));
-            memory_region_init_io(&s->tdnr.mmio, OBJECT(s), &s5m2_tdnr_ops,
-                                  &s->tdnr, "s5m2.tdnr",
-                                  (S5M2_ISP_PIPES + 1) * S5M2_TDNR_STRIDE);
-            memory_region_add_subregion(sysmem, 0x162c0000, &s->tdnr.mmio);
-            s5m2_tdnr_load_frames(s);
-            qemu_register_reset(s5m2_tdnr_reset, &s->tdnr);
-            s5m2_create_isp_triggers(s, &s->ltm, sysmem, "s5m2.ltm",
-                                     0x16240000, 0x2000, true,
-                                     ltm, ARRAY_SIZE(ltm));
-            s5m2_create_isp_triggers(s, &s->b2r, sysmem, "s5m2.b2r",
-                                     0x16220000, 0x1000, true,
-                                     b2r, ARRAY_SIZE(b2r));
-            s->b2r.layout = ISP_TRG_B2R;
-            s5m2_create_isp_triggers(s, &s->b2b, sysmem, "s5m2.b2b",
-                                     0x16200000, 0x8000, true,
-                                     b2b, ARRAY_SIZE(b2b));
-            s5m2_create_isp_triggers(s, &s->sro, sysmem, "s5m2.sro",
-                                     0x16100000, 0x8000, true,
-                                     sro, ARRAY_SIZE(sro));
+                           0x16689000, 1);
         }
         s5m2_create_rsz(s, sysmem);
         s5m2_jpeg_init(&s->jpeg, OBJECT(s), sysmem, 0x16e20000,
@@ -5977,7 +8611,7 @@ static void s5m2_init(MachineState *machine)
         s5m2_create_i2c(s, sysmem);
         s5m2_create_disp(s, sysmem);
         s5m2_create_csio(s, sysmem);
-        if (rtos_payload) {
+        if (has_payload || loader1_board) {
             const char *vg_profile = getenv("S5M2_GPU_VG");
             unsigned aperture = 8;
 
@@ -6003,14 +8637,22 @@ static void s5m2_init(MachineState *machine)
             memory_region_add_subregion(sysmem, S5M2_GPU_BASE, &s->gpu_host);
         }
         s5m2_create_reload_timer(s, sysmem, &s->rtos_tick, S5M2_RTOS_TICK_BASE,
-                                 "s5m2.rtos-tick", S5M2_RTOS_TICK_SPI, S5M2_RTOS_TICK_HZ);
+                                 "s5m2.rtos-tick", S5M2_RTOS_TICK_SPI);
         s5m2_create_reload_timer(s, sysmem, &s->app_timer, S5M2_APP_TIMER_BASE,
-                                 "s5m2.app-timer", S5M2_APP_TIMER_SPI, S5M2_APP_TIMER_HZ);
+                                 "s5m2.app-timer", S5M2_APP_TIMER_SPI);
+        /* The camera uses channels 1 and 2 for sensor timing, 3 through 6
+         * for concurrent shutter operations, and 7 for short service delays. */
+        for (unsigned ch = 1; ch <= ARRAY_SIZE(s->imaging_timer); ch++) {
+            g_autofree char *name = g_strdup_printf("s5m2.timer%u", ch);
+
+            s5m2_create_reload_timer(s, sysmem, &s->imaging_timer[ch - 1],
+                                     S5M2_APP_TIMER_BASE + ch * 0x10,
+                                     name, S5M2_APP_TIMER_SPI + ch);
+        }
         s5m2_create_reload_timer(s, sysmem, &s->peripheral_timer, S5M2_PERI_TIMER_BASE,
-                                 "s5m2.peripheral-timer", S5M2_PERI_TIMER_SPI,
-                                 S5M2_APP_TIMER_HZ);
+                                 "s5m2.peripheral-timer", S5M2_PERI_TIMER_SPI);
         s5m2_create_reload_timer(s, sysmem, &s->rtos_aux_timer, S5M2_RTOS_AUX_TIMER,
-                                 "s5m2.rtos-aux-timer", -1, S5M2_RTOS_TICK_HZ);
+                                 "s5m2.rtos-aux-timer", -1);
     }
     if (getenv("S5M2_GIC_IRQ")) {
         s->gic_irq = atoi(getenv("S5M2_GIC_IRQ"));
@@ -6058,17 +8700,100 @@ static void s5m2_machine_class_init(ObjectClass *oc, void *data)
     mc->ignore_memory_transaction_failures = true;
 }
 
+static void s5m2_tick_destroy(S5M2ReloadTimer *tick)
+{
+    if (memory_region_is_mapped(&tick->mmio)) {
+        timer_del(&tick->event);
+        qemu_unregister_reset(s5m2_tick_reset, tick);
+    }
+}
+
 static void s5m2_machine_finalize(Object *obj)
 {
     S5M2MachineState *s = S5M2_MACHINE(obj);
 
+    for (unsigned ch = 0; ch < ARRAY_SIZE(s->imaging_timer); ch++) {
+        s5m2_tick_destroy(&s->imaging_timer[ch]);
+    }
+    s5m2_tick_destroy(&s->rtos_tick);
+    s5m2_tick_destroy(&s->app_timer);
+    s5m2_tick_destroy(&s->peripheral_timer);
+    s5m2_tick_destroy(&s->rtos_aux_timer);
+    if (s->shutter.enabled) {
+        qemu_unregister_reset(s5m2_shutter_reset, &s->shutter);
+        timer_del(&s->shutter.travel);
+    }
     for (unsigned i = 0; i < ARRAY_SIZE(s->tdnr.frames); i++) {
         g_free(s->tdnr.frames[i]);
     }
     for (unsigned pipe = 0; pipe < S5M2_ISP_PIPES; pipe++) {
         qemu_free_irq(s->tdnr.irq[pipe]);
     }
+    if (memory_region_is_mapped(&s->sensor_rx.rx_mmio)) {
+        qemu_unregister_reset(s5m2_sensor_rx_reset, &s->sensor_rx);
+    }
+    if (memory_region_is_mapped(&s->ltm.mmio)) {
+        qemu_unregister_reset(s5m2_ltm_reset, &s->ltm);
+        g_free(s->ltm.frame);
+    }
+    if (memory_region_is_mapped(&s->sensor_p2m.mmio)) {
+        qemu_unregister_reset(s5m2_sensor_write_reset, &s->sensor_write);
+        qemu_free_irq(s->sensor_write.irq);
+        g_free(s->sensor_write.frame);
+        qemu_unregister_reset(s5m2_sensor_p2m_reset, &s->sensor_p2m);
+        qemu_unregister_reset(s5m2_br_reset, &s->buffer_reader0);
+        qemu_unregister_reset(s5m2_br_reset, &s->buffer_reader1);
+        qemu_unregister_reset(s5m2_br_reset, &s->buffer_reader2);
+        qemu_unregister_reset(s5m2_sro_buffer_descriptors_reset,
+                              &s->sro_buffer_descriptors);
+        qemu_unregister_reset(s5m2_isp_trigger_reset, &s->sro);
+        for (unsigned pipe = 0; pipe < S5M2_ISP_PIPES; pipe++) {
+            S5M2SroRegisters *sro = &s->sro_registers[pipe];
+
+            for (unsigned ch = 0; ch < ARRAY_SIZE(sro->raw); ch++) {
+                g_clear_pointer(&sro->raw[ch], g_bytes_unref);
+            }
+        }
+        for (unsigned i = 0; i < ARRAY_SIZE(s->sro_output); i++) {
+            g_free(s->sro_output[i]);
+        }
+        for (unsigned pipe = 0; pipe < ARRAY_SIZE(s->r2y); pipe++) {
+            qemu_unregister_reset(s5m2_r2y_reset, &s->r2y[pipe]);
+        }
+        qemu_unregister_reset(s5m2_cnr_reset, &s->cnr);
+        qemu_unregister_reset(s5m2_stu_reset, &s->stu);
+        qemu_unregister_reset(s5m2_ipu_reset, &s->ipu.wrapper);
+        g_free(s->ipu.wrapper.regs);
+        for (unsigned core = 0; core < ARRAY_SIZE(s->ipu.core); core++) {
+            qemu_unregister_reset(s5m2_ipu_reset, &s->ipu.core[core]);
+            g_free(s->ipu.core[core].regs);
+        }
+    }
+    s5m2_image_spi_destroy(&s->image_spi);
+    if (s->statistics.ram) {
+        qemu_unregister_reset(s5m2_stat_reset, &s->statistics);
+        qemu_free_irq(s->statistics.irq);
+    }
     g_free(s->fb.preview);
+    if (getenv("S5M2_LOADER1_DDR")) {
+        s5m2_loader1_dramc_destroy(&s->loader1_dramc);
+        s5m2_loader1_ddr_destroy(&s->loader1_ddr);
+    }
+    if (memory_region_is_mapped(&s->loader1_control.mmio)) {
+        qemu_unregister_reset(s5m2_loader1_cpu_reset, &s->loader1_cpu);
+        qemu_unregister_reset(s5m2_clksel9_reset, &s->clksel9);
+        qemu_unregister_reset(s5m2_loader1_control_reset, &s->loader1_control);
+        timer_del(&s->loader1_control.completion);
+        for (unsigned i = 0; i < ARRAY_SIZE(s->loader1_clock); i++) {
+            S5M2ClockUpdate *clock = &s->loader1_clock[i];
+
+            qemu_unregister_reset(s5m2_clock_update_reset, clock);
+            timer_del(&clock->update);
+        }
+    }
+    if (memory_region_is_mapped(&s->nand_dma_window)) {
+        qemu_unregister_reset(s5m2_nand_reset_window, s);
+    }
     if (s->nand_raw) {
         qemu_remove_exit_notifier(&s->nand_close);
         s5m2_close_nand(&s->nand_close, NULL);

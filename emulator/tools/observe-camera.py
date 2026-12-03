@@ -33,10 +33,12 @@ def read_physical(stream, address, size):
 
 
 def show_isp_wait(stream):
-    # V3.7 worker 0. The callback aggregator at 0x11d781af0 tests these masks.
-    base_offset = 0x830
-    words = struct.unpack("<10I", read_physical(stream, 0x417CD5128, 0x28))
+    # V3.7 worker 0. The RAW and YC callback aggregators start at
+    # 0x11d781a60 and 0x11d781af0 respectively.
+    base_offset = 0x818
+    words = struct.unpack("<16I", read_physical(stream, 0x417CD5110, 0x40))
     pairs = (
+        ("SEN.PWCH", 0x818, 0x81c),
         ("B2B[0]",  0x830, 0x838),
         ("B2B[1]",  0x834, 0x83c),
         ("LTM",     0x840, 0x844),
@@ -50,6 +52,17 @@ def show_isp_wait(stream):
         received = words[(received_offset - base_offset) // 4]
         print(f"{name:<8}  +{required_offset:03x}/+{received_offset:03x}     "
               f"{required:#010x}  {received:#010x}  {required & ~received:#010x}")
+    for pipe in range(2):
+        settings = read_physical(stream, 0x162C0040 + pipe * 0x1000, 0x148)
+        mode, layout, size = struct.unpack_from("<III", settings)
+        if not size:
+            continue
+        y_base, c_base = struct.unpack_from("<QQ", settings, 0x120)
+        pitch, = struct.unpack_from("<I", settings, 0x140)
+        print(f"TDNR[{pipe}] {size & 0xffff}x{size >> 16}, "
+              f"format {mode:#x}, layout {layout:#x}")
+        print(f"  Y device address {y_base:#x}, stride {pitch & 0xffff:#x}")
+        print(f"  C device address {c_base:#x}, stride {pitch >> 16:#x}")
 
 
 def main():
@@ -63,7 +76,7 @@ def main():
     parser.add_argument("--isp-log", type=Path, metavar="FILE",
                         help="save IEFW messages from the V3.7 trace buffer (S5M2_FW_TRACE=isp)")
     parser.add_argument("--isp-wait", action="store_true",
-                        help="show required, received and missing V3.7 worker 0 frame callbacks")
+                        help="show V3.7 worker 0 frame callbacks and current TDNR write addresses")
     args = parser.parse_args()
     if args.screen and args.isp_log and args.screen.resolve() == args.isp_log.resolve():
         parser.error("--screen and --isp-log require different output files")

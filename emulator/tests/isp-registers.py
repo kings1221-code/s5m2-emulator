@@ -233,6 +233,7 @@ def check_dce(q):
 
 def check_still_rsz(q):
     source, output, core = 0x16421200, 0x16422300, 0x16423300
+    blend = 0x1642c000
     pending, irq = 0xd000214, 1 << (171 % 32)
     a, b, y, c = 0x404020000, 0x404021000, 0x404022000, 0x404023000
     pitch = 16
@@ -259,10 +260,15 @@ def check_still_rsz(q):
                             (output + 0x20, y), (output + 0x28, c)):
         q(f'writeq {address:#x} {target:#x}')
 
+    q(f'writel {blend + 0x0c:#x} 2')
+    q(f'writel {blend + 0x14:#x} 0x10')
+    q(f'writel {blend + 8:#x} 1')
     q(f'writel {source + 0x38:#x} 4')
     q(f'writel {source + 4:#x} 0x801')
     assert q(f'readl {source + 0x1c:#x}') == 0
     assert q(f'readl {output + 0x1c:#x}') == 0
+    assert q(f'readl {blend + 8:#x}') == 1
+    assert q(f'readl {blend + 0x18:#x}') == 0
     assert q(f'readl {pending:#x}') & irq == 0
     q(f'writel {source + 4:#x} 0')
     q(f'writel {source + 0x38:#x} {pitch}')
@@ -270,6 +276,8 @@ def check_still_rsz(q):
     assert q(f'readl {source + 4:#x}') == 0x802
     assert q(f'readl {source + 0x1c:#x}') == 0x100
     assert q(f'readl {output + 0x1c:#x}') == 0x100
+    assert q(f'readl {blend + 8:#x}') == 2
+    assert q(f'readl {blend + 0x18:#x}') == 0x10
     assert q(f'readl {pending:#x}') & irq
     for address, delta in ((y, 0), (c, 12)):
         for row, samples in enumerate(source_rows[1:3]):
@@ -281,6 +289,9 @@ def check_still_rsz(q):
     q(f'writel {output + 0x1c:#x} 0x100')
     assert q(f'readl {source + 0x1c:#x}') == 0
     assert q(f'readl {output + 0x1c:#x}') == 0
+    assert q(f'readl {pending:#x}') & irq
+    q(f'writel {blend + 0x18:#x} 0x10')
+    assert q(f'readl {blend + 0x18:#x}') == 0
     assert q(f'readl {pending:#x}') & irq == 0
 
 

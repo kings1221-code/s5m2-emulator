@@ -2329,7 +2329,7 @@ typedef struct S5M2MachineState {
     S5M2SensorP2M sensor_p2m;
     S5M2SensorWrite sensor_write;
     S5M2Statistics statistics;
-    S5M2RszBank rsz[3]; /* input, output, geometry cores */
+    S5M2RszBank rsz[4]; /* input, output, geometry cores, blend */
     qemu_irq rsz_irq;
     S5M2Jpeg jpeg;
     MemoryRegion iefw_sram;
@@ -4781,12 +4781,16 @@ enum {
     RSZ_INPUT_HEIGHT = 0x1c, RSZ_REDUCTION = 0x20,
     RSZ_TRIM_X = 0x24, RSZ_TRIM_Y = 0x28, RSZ_OUTPUT_WIDTH = 0x2c,
     RSZ_OUTPUT_HEIGHT = 0x30,
+    RSZ_BLEND_BANK = 3, RSZ_BLEND_TRIGGER = 0x08, RSZ_BLEND_CTRL = 0x0c,
+    RSZ_BLEND_INT_ENABLE = 0x14, RSZ_BLEND_INT_FLAG = 0x18,
+    RSZ_BLEND_SOURCE = 0x24,
 };
 
 #define RSZ_REG(regs, off) ((regs)[(off) / 4])
 #define RSZ_INPUT_DONE BIT(8)
 #define RSZ_OUTPUT_DONE BIT(0)
 #define RSZ_PACKED10_OUTPUT_DONE BIT(8)
+#define RSZ_BLEND_DONE BIT(4)
 
 typedef struct S5M2RszPlane {
     uint8_t *data;
@@ -4802,7 +4806,9 @@ static uint32_t *s5m2_rsz_channel(S5M2RszBank *bank, unsigned channel)
 
 static void s5m2_rsz_irq(S5M2MachineState *s)
 {
-    uint32_t pending = 0;
+    uint32_t *blend = s->rsz[RSZ_BLEND_BANK].regs;
+    uint32_t pending = RSZ_REG(blend, RSZ_BLEND_INT_FLAG) &
+                       RSZ_REG(blend, RSZ_BLEND_INT_ENABLE);
 
     for (unsigned bank = 0; bank < 2; bank++) {
         for (unsigned i = 0; i < s->rsz[bank].channels; i++) {
@@ -4940,6 +4946,7 @@ static void s5m2_rsz_start(S5M2RszBank *bank, unsigned input, uint32_t trigger)
     S5M2MachineState *s = bank->machine;
     unsigned mask = extract32(trigger, 8, 5);
     uint32_t *in = s5m2_rsz_channel(bank, input);
+    uint32_t *blend = s->rsz[RSZ_BLEND_BANK].regs;
     uint32_t *out;
     unsigned output;
     bool packed = extract32(RSZ_REG(in, RSZ_CONTROL), 8, 3) == 2;
@@ -4958,6 +4965,12 @@ static void s5m2_rsz_start(S5M2RszBank *bank, unsigned input, uint32_t trigger)
                                               RSZ_OUTPUT_DONE;
     RSZ_REG(in, S5M2_RSZ_TRIGGER) = (trigger & ~3u) | 2;
     RSZ_REG(out, S5M2_RSZ_TRIGGER) = (RSZ_REG(out, S5M2_RSZ_TRIGGER) & ~3u) | 2;
+    /* V3.7 arms the blend channel before requesting the still tile. */
+    if (packed && output == 3 && RSZ_REG(blend, RSZ_BLEND_TRIGGER) == 1 &&
+        RSZ_REG(blend, RSZ_BLEND_CTRL) == 2 && RSZ_REG(blend, RSZ_BLEND_SOURCE) == 0) {
+        RSZ_REG(blend, RSZ_BLEND_TRIGGER) = 2;
+        RSZ_REG(blend, RSZ_BLEND_INT_FLAG) |= RSZ_BLEND_DONE;
+    }
     s5m2_rsz_irq(s);
 }
 
@@ -4970,6 +4983,9 @@ static uint64_t s5m2_rsz_read(void *opaque, hwaddr off, unsigned size)
         /* IM_RSZ_{In,Out}_Get_Trg recognizes state 2 as stopped. */
         return (value & ~3U) | ((value & 3) == 1 ? 1 : 2);
     }
+    if (bank->index == RSZ_BLEND_BANK && off == RSZ_BLEND_TRIGGER) {
+        return (value & 3) == 1 ? 1 : 2;
+    }
     return value;
 }
 
@@ -4981,13 +4997,17 @@ static void s5m2_rsz_write(void *opaque, hwaddr off, uint64_t value,
 
     unsigned offset = off % S5M2_RSZ_CHANNEL_STRIDE;
 
-    if (bank->index < 2 && offset == S5M2_RSZ_INT_FLAG) {
+    bool blend = bank->index == RSZ_BLEND_BANK;
+
+    if ((bank->index < 2 && offset == S5M2_RSZ_INT_FLAG) ||
+        (blend && offset == RSZ_BLEND_INT_FLAG)) {
         *reg &= ~value;
         s5m2_rsz_irq(bank->machine);
         return;
     }
     *reg = value;
-    if (bank->index < 2 && offset == RSZ_INT_ENABLE) {
+    if ((bank->index < 2 && offset == RSZ_INT_ENABLE) ||
+        (blend && offset == RSZ_BLEND_INT_ENABLE)) {
         s5m2_rsz_irq(bank->machine);
     }
     if (bank->index == 0 && offset == S5M2_RSZ_TRIGGER && (value & 3) == 1) {
@@ -6714,6 +6734,7 @@ static void s5m2_create_rsz(S5M2MachineState *s, MemoryRegion *sysmem)
         { "s5m2.rsz-input",  0x16421000, 3 },
         { "s5m2.rsz-output", 0x16422000, 5 },
         { "s5m2.rsz-core",   0x16423000, 5 },
+        { "s5m2.rsz-blend",  0x1642c000, 1 },
     };
 
     s->rsz_irq = qemu_allocate_irq(s5m2_rtos_peripheral_irq, s,

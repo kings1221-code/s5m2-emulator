@@ -166,6 +166,13 @@ def check_ipu_versions(q):
     assert [q(f'readl {core + 0x2000:#x}') for core in cores] == [1, 2, 0, 4]
 
 
+def pack_10bit(samples):
+    return b''.join(
+        sum(v << (10 * i) for i, v in enumerate(samples[pos:pos + 3])).to_bytes(4, 'little')
+        for pos in range(0, len(samples), 3)
+    )
+
+
 def check_dce(q):
     wrapper = 0x1e800000
     pending, irq = 0xd000210, 1 << (149 % 32)
@@ -174,12 +181,6 @@ def check_dce(q):
     source_pitch, target_pitch = 0x20, 0x30
     rows = [[5, 116, 230, 332, 402, 505, 610, 725],
             [821, 311, 125, 930, 510, 695, 410, 981]]
-
-    def pack(samples):
-        return b''.join(
-            sum(v << (10 * i) for i, v in enumerate(samples[pos:pos + 3])).to_bytes(4, 'little')
-            for pos in range(0, len(samples), 3)
-        )
 
     def program(core, mode, dest):
         registers = {
@@ -193,7 +194,7 @@ def check_dce(q):
         q(f'writel {core + 0x208:#x} 1')
 
     for row, samples in enumerate(rows):
-        data = (pack(samples) + b'\x5a' * source_pitch)[:source_pitch]
+        data = pack_10bit(samples).ljust(source_pitch, b'\x5a')
         q(f'write {source + source_pitch * row:#x} {len(data)} 0x{data.hex()}')
     assert q(f'readl {wrapper + 0x1c:#x}') == idle
     q('writel 0x1e9c020c 1')
@@ -222,12 +223,65 @@ def check_dce(q):
         assert q(f'readl {pending:#x}') & irq
         for row, samples in enumerate(rows):
             src = samples[-2:] * 2 if chroma else samples[-1:] * 4
-            expected = pack(samples + src).ljust(target_pitch, b'\xa5')
+            expected = pack_10bit(samples + src).ljust(target_pitch, b'\xa5')
             got = q(f'read {target + row * target_pitch:#x} {target_pitch}')
             assert got.to_bytes(target_pitch, 'big') == expected
         q(f'writel {wrapper + 4:#x} {done:#x}')
         assert q(f'readl {wrapper + 8:#x}') == 0
         assert q(f'readl {pending:#x}') & irq == 0
+
+
+def check_still_rsz(q):
+    source, output, core = 0x16421200, 0x16422300, 0x16423300
+    pending, irq = 0xd000214, 1 << (171 % 32)
+    a, b, y, c = 0x404020000, 0x404021000, 0x404022000, 0x404023000
+    pitch = 16
+    source_rows = [[4 * (40 * i + 3 * x) + 1 for x in range(8)] for i in range(4)]
+
+    for address, delta in ((a, 0), (b, 12)):
+        for row, samples in enumerate(source_rows):
+            pixels = pack_10bit([v + delta for v in samples]).ljust(pitch, b'\x5a')
+            q(f'write {address + row * pitch:#x} {pitch} 0x{pixels.hex()}')
+
+    for address in (y, c):
+        image = b'\xa5' * (pitch * 2)
+        q(f'write {address:#x} {len(image)} 0x{image.hex()}')
+    for base, config in (
+        (source, {0x0c: 0x41200210, 0x18: 0x1110, 0x38: pitch, 0x3c: pitch,
+                  0x4c: 8, 0x50: 4}),
+        (output, {0x0c: 0x41100010, 0x18: 0x100, 0x38: pitch, 0x3c: pitch}),
+        (core, {0x08: 2 << 14, 0x0c: 1 << 14, 0x10: 1 << 14, 0x14: 1 << 14,
+                0x18: 4, 0x1c: 2, 0x2c: 4, 0x30: 2}),
+    ):
+        for off, val in config.items():
+            q(f'writel {base + off:#x} {val:#x}')
+    for address, target in ((source + 0x20, a), (source + 0x28, b),
+                            (output + 0x20, y), (output + 0x28, c)):
+        q(f'writeq {address:#x} {target:#x}')
+
+    q(f'writel {source + 0x38:#x} 4')
+    q(f'writel {source + 4:#x} 0x801')
+    assert q(f'readl {source + 0x1c:#x}') == 0
+    assert q(f'readl {output + 0x1c:#x}') == 0
+    assert q(f'readl {pending:#x}') & irq == 0
+    q(f'writel {source + 4:#x} 0')
+    q(f'writel {source + 0x38:#x} {pitch}')
+    q(f'writel {source + 4:#x} 0x801')
+    assert q(f'readl {source + 4:#x}') == 0x802
+    assert q(f'readl {source + 0x1c:#x}') == 0x100
+    assert q(f'readl {output + 0x1c:#x}') == 0x100
+    assert q(f'readl {pending:#x}') & irq
+    for address, delta in ((y, 0), (c, 12)):
+        for row, samples in enumerate(source_rows[1:3]):
+            expected = bytes((v + delta) >> 2 for v in samples[2:6]).ljust(pitch, b'\xa5')
+            got = q(f'read {address + row * pitch:#x} {pitch}').to_bytes(pitch, 'big')
+            assert got == expected
+    q(f'writel {source + 0x1c:#x} 0x100')
+    assert q(f'readl {pending:#x}') & irq
+    q(f'writel {output + 0x1c:#x} 0x100')
+    assert q(f'readl {source + 0x1c:#x}') == 0
+    assert q(f'readl {output + 0x1c:#x}') == 0
+    assert q(f'readl {pending:#x}') & irq == 0
 
 
 def check_sensor_receiver(q, qmp):
@@ -1029,11 +1083,12 @@ def main():
             check_ldcha(q, ldcha_grid)
             check_ipu_versions(q)
             check_dce(q)
+            check_still_rsz(q)
             check_buffer_readers(q, qmp)
             check_sensor_receiver(q, qmp)
             check_sensor_flags(q, qmp)
         check_sro_pwch(args.qemu.resolve(), Path(tmp))
-    print('PASS: F_B2R/TDNR, SRO/LTM/R2Y/CNR DMA, STU/LDCHA DMA, IPU/DCE, SEN.P2M, '
+    print('PASS: F_B2R/TDNR, SRO/LTM/R2Y/CNR DMA, STU/LDCHA DMA, IPU/DCE, RSZ, SEN.P2M, '
           'frame configuration, '
           'zoom ports, reset, IEFW SRAM, buffer readers, sensor PHY, SLVS-EC and sensor W1C.')
 

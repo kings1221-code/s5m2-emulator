@@ -4786,6 +4786,7 @@ enum {
 #define RSZ_REG(regs, off) ((regs)[(off) / 4])
 #define RSZ_INPUT_DONE BIT(8)
 #define RSZ_OUTPUT_DONE BIT(0)
+#define RSZ_PACKED10_OUTPUT_DONE BIT(8)
 
 typedef struct S5M2RszPlane {
     uint8_t *data;
@@ -4834,7 +4835,13 @@ static bool s5m2_rsz_plane(MemoryRegion *ram, uint32_t *regs, bool chroma,
     return true;
 }
 
-static bool s5m2_rsz_convert(S5M2MachineState *s, unsigned input, unsigned output)
+static unsigned s5m2_packed10_sample(const uint8_t *line, unsigned col)
+{
+    return ldl_le_p(line + (col / 3) * 4) >> ((col % 3) * 10) & 0x3ff;
+}
+
+static bool s5m2_rsz_convert(S5M2MachineState *s, unsigned input, unsigned output,
+                            bool packed)
 {
     uint32_t *in = s5m2_rsz_channel(&s->rsz[0], input);
     uint32_t *out = s5m2_rsz_channel(&s->rsz[1], output);
@@ -4843,29 +4850,48 @@ static bool s5m2_rsz_convert(S5M2MachineState *s, unsigned input, unsigned outpu
     const unsigned ow = RSZ_REG(core, RSZ_OUTPUT_WIDTH), oh = RSZ_REG(core, RSZ_OUTPUT_HEIGHT);
     const unsigned source_format = extract32(RSZ_REG(in, RSZ_CONTROL), 4, 3);
     const unsigned target_format = extract32(RSZ_REG(out, RSZ_CONTROL), 4, 3);
+    const unsigned dma_width = RSZ_REG(in, RSZ_PIC_WIDTH);
+    const unsigned dma_height = RSZ_REG(in, RSZ_PIC_HEIGHT);
+    const unsigned route = RSZ_REG(core, RSZ_CORE_INPUT) & 7;
     unsigned reduce = RSZ_REG(core, RSZ_REDUCTION);
     unsigned in_vsub = source_format == 0 ? 2 : 1;
     unsigned out_vsub = target_format == 0 ? 2 : 1;
     unsigned shift_x = RSZ_REG(core, RSZ_PHASE_X), shift_y = RSZ_REG(core, RSZ_PHASE_Y);
     unsigned step_x = RSZ_REG(core, RSZ_STEP_X), step_y = RSZ_REG(core, RSZ_STEP_Y);
+    unsigned src_width = iw, src_height = ih, src_row_bytes = iw;
     MemoryRegion *ram = MACHINE(s)->ram;
     S5M2RszPlane sy, sc, dy, dc;
     g_autofree uint8_t *luma = NULL;
     g_autofree uint8_t *chroma = NULL;
 
-    /* V3.7 playback uses linear 8-bit Y and interleaved CbCr. The core
-     * pitches have 14 fractional bits, after its power-of-two reduction. */
+    /* The core pitches have 14 fractional bits, after its power-of-two
+     * reduction. Both modes use separate Y and interleaved CbCr planes. */
     if (!iw || !ih || !ow || !oh || iw > 0x3fff || ih > 0x3fff ||
         ow > 0x3fff || oh > 0x3fff || ((iw | ow) & 1) ||
         source_format > 1 || target_format > 1 || reduce > 1 ||
         !step_x || !step_y || step_x > 0xffff || step_y > 0xffff ||
-        (RSZ_REG(core, RSZ_CORE_INPUT) & 7) != input + 1 ||
-        RSZ_REG(core, RSZ_TRIM_X) || RSZ_REG(core, RSZ_TRIM_Y) ||
-        RSZ_REG(in, RSZ_PIC_WIDTH) != iw || RSZ_REG(in, RSZ_PIC_HEIGHT) != ih) {
+        RSZ_REG(core, RSZ_TRIM_X) || RSZ_REG(core, RSZ_TRIM_Y)) {
         return false;
     }
-    if (!s5m2_rsz_plane(ram, in, false, iw, ih, &sy) ||
-        !s5m2_rsz_plane(ram, in, true, iw, DIV_ROUND_UP(ih, in_vsub), &sc) ||
+    step_x <<= reduce;
+    step_y <<= reduce;
+    if (packed) {
+        /* The still memory port selects its core in the input trigger.
+         * The DMA image is wider than the tile programmed in that core. */
+        if (route != 0 || dma_width < iw || dma_width > 0x3fff ||
+            dma_height < ih || dma_height > 0x3fff || (dma_width & 1) ||
+            extract32(RSZ_REG(out, RSZ_CONTROL), 8, 3) != 0) {
+            return false;
+        }
+        src_width = MIN(dma_width, 1 + ((uint64_t)(ow - 1) * step_x + shift_x) / 0x4000);
+        src_height = MIN(dma_height, 1 + ((uint64_t)(oh - 1) * step_y + shift_y) / 0x4000);
+        src_row_bytes = DIV_ROUND_UP(ROUND_UP(src_width, 2), 3) * 4;
+    } else if (route != input + 1 || dma_width != iw || dma_height != ih) {
+        return false;
+    }
+    if (!s5m2_rsz_plane(ram, in, false, src_row_bytes, src_height, &sy) ||
+        !s5m2_rsz_plane(ram, in, true, src_row_bytes,
+                        DIV_ROUND_UP(src_height, in_vsub), &sc) ||
         !s5m2_rsz_plane(ram, out, false, ow, oh, &dy) ||
         !s5m2_rsz_plane(ram, out, true, ow, DIV_ROUND_UP(oh, out_vsub), &dc)) {
         return false;
@@ -4879,10 +4905,8 @@ static bool s5m2_rsz_convert(S5M2MachineState *s, unsigned input, unsigned outpu
     }
     memcpy(luma, sy.data, sy.length);
     memcpy(chroma, sc.data, sc.length);
-    step_x <<= reduce;
-    step_y <<= reduce;
     for (unsigned y = 0; y < oh; y++) {
-        size_t source_y = MIN(ih - 1, ((uint64_t)y * step_y + shift_y) >> 14);
+        size_t source_y = MIN(src_height - 1, ((uint64_t)y * step_y + shift_y) >> 14);
         const uint8_t *src_y = luma + source_y * sy.pitch;
         uint8_t *dest_y = dy.data + (size_t)y * dy.pitch;
         const uint8_t *src_c = chroma + (source_y / in_vsub) * sc.pitch;
@@ -4890,10 +4914,19 @@ static bool s5m2_rsz_convert(S5M2MachineState *s, unsigned input, unsigned outpu
         bool copy_chroma = y % out_vsub == 0;
 
         for (unsigned x = 0; x < ow; x++) {
-            unsigned source_x = MIN(iw - 1, ((uint64_t)x * step_x + shift_x) >> 14);
-            dest_y[x] = src_y[source_x];
+            unsigned source_x = MIN(src_width - 1, ((uint64_t)x * step_x + shift_x) >> 14);
+
+            dest_y[x] = packed ? s5m2_packed10_sample(src_y, source_x) >> 2 :
+                                src_y[source_x];
             if (copy_chroma && !(x & 1)) {
-                memcpy(dest_c + x, src_c + (source_x & ~1u), 2);
+                unsigned pair = source_x & ~1u;
+
+                if (packed) {
+                    dest_c[x] = s5m2_packed10_sample(src_c, pair) >> 2;
+                    dest_c[x + 1] = s5m2_packed10_sample(src_c, pair + 1) >> 2;
+                } else {
+                    memcpy(dest_c + x, src_c + pair, 2);
+                }
             }
         }
     }
@@ -4909,18 +4942,20 @@ static void s5m2_rsz_start(S5M2RszBank *bank, unsigned input, uint32_t trigger)
     uint32_t *in = s5m2_rsz_channel(bank, input);
     uint32_t *out;
     unsigned output;
+    bool packed = extract32(RSZ_REG(in, RSZ_CONTROL), 8, 3) == 2;
 
-    /* The memory-to-memory commands observed in playback select one core. */
+    /* The observed memory-to-memory commands select one core. */
     if (!is_power_of_2(mask)) {
         return;
     }
     output = ctz32(mask);
-    if (!s5m2_rsz_convert(s, input, output)) {
+    if (!s5m2_rsz_convert(s, input, output, packed)) {
         return;
     }
     out = s5m2_rsz_channel(&s->rsz[1], output);
     RSZ_REG(in, S5M2_RSZ_INT_FLAG) |= RSZ_INPUT_DONE;
-    RSZ_REG(out, S5M2_RSZ_INT_FLAG) |= RSZ_OUTPUT_DONE;
+    RSZ_REG(out, S5M2_RSZ_INT_FLAG) |= packed ? RSZ_PACKED10_OUTPUT_DONE :
+                                              RSZ_OUTPUT_DONE;
     RSZ_REG(in, S5M2_RSZ_TRIGGER) = (trigger & ~3u) | 2;
     RSZ_REG(out, S5M2_RSZ_TRIGGER) = (RSZ_REG(out, S5M2_RSZ_TRIGGER) & ~3u) | 2;
     s5m2_rsz_irq(s);
@@ -6493,11 +6528,6 @@ static uint64_t s5m2_dce_address(const uint32_t *regs, uint32_t offset)
     return 0x400000000ULL | ((base + offset) & 0x7fffffff);
 }
 
-static unsigned s5m2_dce_sample(const uint8_t *line, unsigned col)
-{
-    return ldl_le_p(line + (col / 3) * 4) >> ((col % 3) * 10) & 0x3ff;
-}
-
 static bool s5m2_dce_process(S5M2IpuRegisters *bank)
 {
     S5M2Ipu *ipu = bank->ipu;
@@ -6553,7 +6583,7 @@ static bool s5m2_dce_process(S5M2IpuRegisters *bank)
                 if (col >= in_width) {
                     input_col = in_width - (chroma ? 2 - (col & 1) : 1);
                 }
-                packed |= s5m2_dce_sample(input, input_col) << (lane * 10);
+                packed |= s5m2_packed10_sample(input, input_col) << (lane * 10);
             }
             stl_le_p(output + word * 4, packed);
         }

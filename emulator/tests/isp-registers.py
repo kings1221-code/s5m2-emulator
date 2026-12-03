@@ -260,6 +260,7 @@ def check_still_rsz(q):
                             (output + 0x20, y), (output + 0x28, c)):
         q(f'writeq {address:#x} {target:#x}')
 
+    assert q(f'readl {blend + 4:#x}') == 2
     q(f'writel {blend + 0x0c:#x} 2')
     q(f'writel {blend + 0x14:#x} 0x10')
     q(f'writel {blend + 8:#x} 1')
@@ -267,7 +268,7 @@ def check_still_rsz(q):
     q(f'writel {source + 4:#x} 0x801')
     assert q(f'readl {source + 0x1c:#x}') == 0
     assert q(f'readl {output + 0x1c:#x}') == 0
-    assert q(f'readl {blend + 8:#x}') == 1
+    assert q(f'readl {blend + 4:#x}') == 1
     assert q(f'readl {blend + 0x18:#x}') == 0
     assert q(f'readl {pending:#x}') & irq == 0
     q(f'writel {source + 4:#x} 0')
@@ -276,7 +277,7 @@ def check_still_rsz(q):
     assert q(f'readl {source + 4:#x}') == 0x802
     assert q(f'readl {source + 0x1c:#x}') == 0x100
     assert q(f'readl {output + 0x1c:#x}') == 0x100
-    assert q(f'readl {blend + 8:#x}') == 2
+    assert q(f'readl {blend + 4:#x}') == 2
     assert q(f'readl {blend + 0x18:#x}') == 0x10
     assert q(f'readl {pending:#x}') & irq
     for address, delta in ((y, 0), (c, 12)):

@@ -4781,7 +4781,8 @@ enum {
     RSZ_INPUT_HEIGHT = 0x1c, RSZ_REDUCTION = 0x20,
     RSZ_TRIM_X = 0x24, RSZ_TRIM_Y = 0x28, RSZ_OUTPUT_WIDTH = 0x2c,
     RSZ_OUTPUT_HEIGHT = 0x30,
-    RSZ_BLEND_BANK = 3, RSZ_BLEND_TRIGGER = 0x08, RSZ_BLEND_CTRL = 0x0c,
+    RSZ_BLEND_BANK = 3, RSZ_BLEND_STATUS = 0x04, RSZ_BLEND_TRIGGER = 0x08,
+    RSZ_BLEND_CTRL = 0x0c,
     RSZ_BLEND_INT_ENABLE = 0x14, RSZ_BLEND_INT_FLAG = 0x18,
     RSZ_BLEND_SOURCE = 0x24,
 };
@@ -4983,8 +4984,8 @@ static uint64_t s5m2_rsz_read(void *opaque, hwaddr off, unsigned size)
         /* IM_RSZ_{In,Out}_Get_Trg recognizes state 2 as stopped. */
         return (value & ~3U) | ((value & 3) == 1 ? 1 : 2);
     }
-    if (bank->index == RSZ_BLEND_BANK && off == RSZ_BLEND_TRIGGER) {
-        return (value & 3) == 1 ? 1 : 2;
+    if (bank->index == RSZ_BLEND_BANK && off == RSZ_BLEND_STATUS) {
+        return (RSZ_REG(bank->regs, RSZ_BLEND_TRIGGER) & 3) == 1 ? 1 : 2;
     }
     return value;
 }
@@ -4999,6 +5000,9 @@ static void s5m2_rsz_write(void *opaque, hwaddr off, uint64_t value,
 
     bool blend = bank->index == RSZ_BLEND_BANK;
 
+    if (blend && offset == RSZ_BLEND_STATUS) {
+        return;
+    }
     if ((bank->index < 2 && offset == S5M2_RSZ_INT_FLAG) ||
         (blend && offset == RSZ_BLEND_INT_FLAG)) {
         *reg &= ~value;

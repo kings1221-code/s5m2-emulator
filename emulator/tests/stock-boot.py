@@ -10,10 +10,12 @@ from mmap import ACCESS_READ, mmap
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import zlib
@@ -306,7 +308,28 @@ def check_stock_ui(qmp, output, *, menu, playback):
         camera.screen("stock-menu", ui.menu_visible, "ret", attempts=3)
 
 
-def verify_loader1(args, work, output):
+def still_scene(work):
+    names = {
+        "S5M2_SEN_RAW_FRAME": "s5m2_sensor.senraw",
+        "S5M2_SRO_RAW_OUTPUT": "s5m2_sro.rows",
+        "S5M2_SRO_RAW_OUTPUT_WINDOW2": "s5m2_sro_window2.rows",
+        "S5M2_LTM_YC_FRAME": "s5m2_ltm.rows",
+    }
+    members = (*names.values(), "tdnr/2008x1344-p3584.yc",
+               "grids/1284x860-10091f33.grid", "grids/6008x4008-10030755.grid")
+    with tarfile.open(ROOT / "emulator/tests/fixtures/s5m2-still-test-scene.tar.gz") as bundle:
+        for name in members:
+            target = work / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with bundle.extractfile(name) as source, target.open("wb") as output:
+                shutil.copyfileobj(source, output)
+    return {**{key: str(work / name) for key, name in names.items()},
+            "S5M2_ISP_EXPERIMENTAL": "1", "S5M2_TEST_SG_INVERT": "1",
+            "S5M2_DCE_IDENTITY": "1", "S5M2_TDNR_FRAMES": str(work / "tdnr"),
+            "S5M2_LDCHA_GRIDS": str(work / "grids")}
+
+
+def verify_loader1(args, work, output, *, ui_check=None):
     part = args.loader1.read_bytes()
     if sha256(part).hexdigest() != LOADER1_SHA256:
         raise ValueError("Expected the original S5M2 V3.7 loader1 partition")
@@ -326,6 +349,9 @@ def verify_loader1(args, work, output):
     if args.micon_status is not None:
         env["S5M2_LOADER1_MICON_STATUS"] = args.micon_status
         (output / "micon-status.txt").write_text(f"User-modeled command 4e status: {args.micon_status}\n")
+    if args.test_scene:
+        env.update(still_scene(work))
+        qemu.remove("-snapshot")
     if args.require_handoff:
         qemu += ["-gdb", f"unix:{work / 'gdb'},server=on,wait=off"]
     trace = output / "instructions.trace"
@@ -333,6 +359,8 @@ def verify_loader1(args, work, output):
              "-D", trace]
     if args.playback:
         qemu += ["-trace", "enable=sdcard_read_block"]
+    if args.test_scene and args.card:
+        qemu += ["-trace", "enable=sdcard_write_block"]
     memory = work / "memory"
     vector = 0x08400000
 
@@ -349,7 +377,9 @@ def verify_loader1(args, work, output):
             time.sleep(0.04)
         else:
             raise RuntimeError("Stock loader1 did not install the expected SRAM vector")
-        if args.menu or args.playback:
+        if ui_check is not None:
+            ui_check(qmp, output)
+        elif args.menu or args.playback:
             check_stock_ui(qmp, output, menu=args.menu, playback=args.playback)
         else:
             time.sleep(args.loader1_seconds)
@@ -374,12 +404,12 @@ def verify_loader1(args, work, output):
         state = "; first hardware poll exited" if args.loader1_control else ""
         if args.require_handoff:
             state = "; RTOS handoff and decompressed application startup verified"
-        if (args.menu or args.playback) and START_KERNEL not in (output / "uart.log").read_bytes():
+        if (args.menu or args.playback or ui_check is not None) and START_KERNEL not in (output / "uart.log").read_bytes():
             raise RuntimeError("Camera UI appeared without a stock U-Boot kernel handoff")
         if args.playback:
-            if not re.search(r"^sdcard_read_block ", lines, re.M):
+            if not re.search(r"^sdcard_read_block ", trace.read_text(errors="replace"), re.M):
                 raise RuntimeError("No SD card block reads during Loader1 playback")
-            state += "; fixture photo read from slot 1 and verified on LCD"
+            state += "; photo read from slot 1 and verified on LCD"
         if args.menu:
             state += "; stock LCD menu verified"
         if pc == 0x0820209c:
@@ -401,6 +431,7 @@ def main():
     parser.add_argument("--micon-sram", type=Path, help="local capture of 0x08400000 with the cached Loader1 Micon data")
     parser.add_argument("--menu", action="store_true", help="operate the first-boot dialogs and verify the native menu")
     parser.add_argument("--playback", action="store_true", help="verify playback of the bundled slot 1 test photo on the stock LCD")
+    parser.add_argument("--test-scene", action="store_true", help="enable the still test scene with a writable SD image")
     parser.add_argument("--observe", action="store_true", help="leave the native QEMU window open after observation")
     parser.add_argument("--require-handoff", action="store_true", help="verify both guest-loaded images and break on the stock RTOS entry")
     parser.add_argument("--loader1-ddr", action="store_true", help="enable the functional V3.7 two-channel DDR PHY")
@@ -425,6 +456,8 @@ def main():
         parser.error("--require-handoff requires --loader1-ddr")
     if args.loader1_ddr and not (args.loader1_control and args.micon_sram):
         parser.error("--loader1-ddr requires --loader1-control and --micon-sram")
+    if args.test_scene and not (args.loader1_only and args.loader1_ddr):
+        parser.error("--test-scene requires --loader1-only and --loader1-ddr")
     if args.loader1_seconds <= 0:
         parser.error("--loader1-seconds must be positive")
     args.output_dir.mkdir(parents=True, exist_ok=True)
@@ -447,8 +480,12 @@ def main():
                 verify_uboot(args, work, evidence, loads, linux, media)
         if args.loader1:
             if args.card is None and not args.no_card:
-                args.card = Path(subprocess.check_output(
-                    [sys.executable, TOOLS / "make-sd-card.py", "--ensure-default"], text=True).strip())
+                if args.test_scene:
+                    args.card = output / "slot1.raw"
+                    subprocess.run([sys.executable, TOOLS / "make-sd-card.py", args.card], check=True)
+                else:
+                    args.card = Path(subprocess.check_output(
+                        [sys.executable, TOOLS / "make-sd-card.py", "--ensure-default"], text=True).strip())
             evidence = output / "loader1"
             evidence.mkdir()
             verify_loader1(args, work, evidence)

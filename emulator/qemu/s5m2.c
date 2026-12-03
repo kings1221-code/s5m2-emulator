@@ -2265,6 +2265,12 @@ static void s5m2_create_clock_update(S5M2ClockUpdate *clock, Object *owner,
 #include "s5m2-shutter.h"
 #include "s5m2-statistics.h"
 
+typedef struct S5M2SdDmaWindow {
+    MemoryRegion mmio;
+    MemoryRegion ddr;
+    uint64_t bank_register;
+} S5M2SdDmaWindow;
+
 typedef struct S5M2MachineState {
     MachineState parent_obj;
     struct arm_boot_info boot;
@@ -2275,7 +2281,7 @@ typedef struct S5M2MachineState {
     MemoryRegion gic_redist[4];
     SDBus *sd_bus[2];
     MemoryRegion sd_dma[2];
-    MemoryRegion sd_dma_ddr[2];
+    S5M2SdDmaWindow sd_dma_window[2];
     MemoryRegion sd_dma_sram[2];
     MemoryRegion sd_mode_mmio[2];
     uint32_t sd_mode[2];
@@ -2329,7 +2335,7 @@ typedef struct S5M2MachineState {
     S5M2SensorP2M sensor_p2m;
     S5M2SensorWrite sensor_write;
     S5M2Statistics statistics;
-    S5M2RszBank rsz[3]; /* input, output, geometry cores */
+    S5M2RszBank rsz[4]; /* input, output, geometry cores, blend */
     qemu_irq rsz_irq;
     S5M2Jpeg jpeg;
     MemoryRegion iefw_sram;
@@ -2436,6 +2442,39 @@ static const MemoryRegionOps s5m2_sd_mode_ops = {
 #define S5M2_SMC_REG_UPDATE    0x8200c001
 #define S5M2_SD_DMA_REG_MASK   0xfffffffc0ULL
 
+static const hwaddr s5m2_sd_dma_bank_reg[] = { 0x140fc0d0, 0x140fc0f0 };
+
+static void s5m2_sd_dma_select(S5M2SdDmaWindow *window, uint64_t value)
+{
+    window->bank_register = value;
+    memory_region_set_alias_offset(&window->ddr, S5M2_LOWRAM_BASE +
+                                               (value & S5M2_SD_DMA_WINDOW_SIZE));
+}
+
+static uint64_t s5m2_sd_dma_read(void *opaque, hwaddr off, unsigned size)
+{
+    S5M2SdDmaWindow *window = opaque;
+
+    return window->bank_register >> (off * 8);
+}
+
+static void s5m2_sd_dma_write(void *opaque, hwaddr off, uint64_t value,
+                             unsigned size)
+{
+    S5M2SdDmaWindow *window = opaque;
+
+    s5m2_sd_dma_select(window, deposit64(window->bank_register, off * 8,
+                                         size * 8, value));
+}
+
+static const MemoryRegionOps s5m2_sd_dma_ops = {
+    .read = s5m2_sd_dma_read,
+    .write = s5m2_sd_dma_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 8 },
+    .impl = { .min_access_size = 4, .max_access_size = 8 },
+};
+
 static bool s5m2_sd_dma_smc(ARMCPU *cpu, void *opaque)
 {
     S5M2MachineState *s = opaque;
@@ -2450,14 +2489,11 @@ static bool s5m2_sd_dma_smc(ARMCPU *cpu, void *opaque)
     /* The firmware's SD driver encodes the low 31 bits in each ADMA
      * descriptor and selects the UHS-I controller's DDR bank through the
      * secure monitor. The two slots have distinct bank registers. */
-    switch (env->xregs[1]) {
-    case 0x140fc0d0:
+    if (env->xregs[1] == s5m2_sd_dma_bank_reg[0]) {
         slot = 0;
-        break;
-    case 0x140fc0f0:
+    } else if (env->xregs[1] == s5m2_sd_dma_bank_reg[1]) {
         slot = 1;
-        break;
-    default:
+    } else {
         return false;
     }
 
@@ -2469,15 +2505,14 @@ static bool s5m2_sd_dma_smc(ARMCPU *cpu, void *opaque)
         return true;
     }
 
-    memory_region_set_alias_offset(&s->sd_dma_ddr[slot],
-                                   S5M2_LOWRAM_BASE + bank);
+    s5m2_sd_dma_select(&s->sd_dma_window[slot], bank);
     env->xregs[0] = 0;
     return true;
 }
 
 static void s5m2_sd_dma_reset(void *opaque)
 {
-    memory_region_set_alias_offset(opaque, S5M2_LOWRAM_BASE);
+    s5m2_sd_dma_select(opaque, 0);
 }
 
 static void s5m2_create_sd_slots(S5M2MachineState *s, MemoryRegion *sysmem)
@@ -2489,6 +2524,7 @@ static void s5m2_create_sd_slots(S5M2MachineState *s, MemoryRegion *sysmem)
         DriveInfo *drive = drive_get_by_index(IF_SD, i);
         DeviceState *host, *card;
         SysBusDevice *sysbus;
+        S5M2SdDmaWindow *window = &s->sd_dma_window[i];
 
         if (!drive) {
             continue;
@@ -2503,12 +2539,16 @@ static void s5m2_create_sd_slots(S5M2MachineState *s, MemoryRegion *sysmem)
                                  S5M2_NAND_BUFFER_BASE, S5M2_NAND_BUFFER_SIZE);
         memory_region_add_subregion(&s->sd_dma[i], S5M2_NAND_BUFFER_BASE,
                                     &s->sd_dma_sram[i]);
-        memory_region_init_alias(&s->sd_dma_ddr[i], OBJECT(s),
+        memory_region_init_alias(&window->ddr, OBJECT(s),
                                  i ? "sd2-ddr" : "sd1-ddr", sysmem,
                                  S5M2_LOWRAM_BASE, S5M2_SD_DMA_WINDOW_SIZE);
         memory_region_add_subregion(&s->sd_dma[i], S5M2_SD_DMA_WINDOW_BUS,
-                                    &s->sd_dma_ddr[i]);
-        qemu_register_reset(s5m2_sd_dma_reset, &s->sd_dma_ddr[i]);
+                                    &window->ddr);
+        /* Original Loader1 uses a 64-bit read/modify/write at these registers. */
+        memory_region_init_io(&window->mmio, OBJECT(s), &s5m2_sd_dma_ops,
+                              window, "s5m2.sd-dma-bank", 8);
+        memory_region_add_subregion(sysmem, s5m2_sd_dma_bank_reg[i], &window->mmio);
+        qemu_register_reset(s5m2_sd_dma_reset, window);
         object_property_set_link(OBJECT(host), "dma", OBJECT(&s->sd_dma[i]),
                                  &error_abort);
         qdev_prop_set_uint8(host, "sd-spec-version", 3);
@@ -4781,11 +4821,16 @@ enum {
     RSZ_INPUT_HEIGHT = 0x1c, RSZ_REDUCTION = 0x20,
     RSZ_TRIM_X = 0x24, RSZ_TRIM_Y = 0x28, RSZ_OUTPUT_WIDTH = 0x2c,
     RSZ_OUTPUT_HEIGHT = 0x30,
+    RSZ_BLEND_BANK = 3, RSZ_BLEND_STATUS = 0x04, RSZ_BLEND_TRIGGER = 0x08,
+    RSZ_BLEND_CTRL = 0x0c,
+    RSZ_BLEND_INT_ENABLE = 0x14, RSZ_BLEND_INT_FLAG = 0x18,
+    RSZ_BLEND_SOURCE = 0x24,
 };
 
 #define RSZ_REG(regs, off) ((regs)[(off) / 4])
-#define RSZ_INPUT_DONE BIT(8)
+#define RSZ_INPUT_DONE BIT(4)
 #define RSZ_OUTPUT_DONE BIT(0)
+#define RSZ_BLEND_DONE BIT(0)
 
 typedef struct S5M2RszPlane {
     uint8_t *data;
@@ -4801,7 +4846,9 @@ static uint32_t *s5m2_rsz_channel(S5M2RszBank *bank, unsigned channel)
 
 static void s5m2_rsz_irq(S5M2MachineState *s)
 {
-    uint32_t pending = 0;
+    uint32_t *blend = s->rsz[RSZ_BLEND_BANK].regs;
+    uint32_t pending = RSZ_REG(blend, RSZ_BLEND_INT_FLAG) &
+                       RSZ_REG(blend, RSZ_BLEND_INT_ENABLE);
 
     for (unsigned bank = 0; bank < 2; bank++) {
         for (unsigned i = 0; i < s->rsz[bank].channels; i++) {
@@ -4834,7 +4881,13 @@ static bool s5m2_rsz_plane(MemoryRegion *ram, uint32_t *regs, bool chroma,
     return true;
 }
 
-static bool s5m2_rsz_convert(S5M2MachineState *s, unsigned input, unsigned output)
+static unsigned s5m2_packed10_sample(const uint8_t *line, unsigned col)
+{
+    return ldl_le_p(line + (col / 3) * 4) >> ((col % 3) * 10) & 0x3ff;
+}
+
+static bool s5m2_rsz_convert(S5M2MachineState *s, unsigned input, unsigned output,
+                            bool packed)
 {
     uint32_t *in = s5m2_rsz_channel(&s->rsz[0], input);
     uint32_t *out = s5m2_rsz_channel(&s->rsz[1], output);
@@ -4843,29 +4896,53 @@ static bool s5m2_rsz_convert(S5M2MachineState *s, unsigned input, unsigned outpu
     const unsigned ow = RSZ_REG(core, RSZ_OUTPUT_WIDTH), oh = RSZ_REG(core, RSZ_OUTPUT_HEIGHT);
     const unsigned source_format = extract32(RSZ_REG(in, RSZ_CONTROL), 4, 3);
     const unsigned target_format = extract32(RSZ_REG(out, RSZ_CONTROL), 4, 3);
+    const unsigned dma_width = RSZ_REG(in, RSZ_PIC_WIDTH);
+    const unsigned dma_height = RSZ_REG(in, RSZ_PIC_HEIGHT);
+    const unsigned route = RSZ_REG(core, RSZ_CORE_INPUT) & 0x17;
+    const bool still_tile = input == 2 && route == (packed ? 0 : 0x10 | input);
     unsigned reduce = RSZ_REG(core, RSZ_REDUCTION);
     unsigned in_vsub = source_format == 0 ? 2 : 1;
     unsigned out_vsub = target_format == 0 ? 2 : 1;
     unsigned shift_x = RSZ_REG(core, RSZ_PHASE_X), shift_y = RSZ_REG(core, RSZ_PHASE_Y);
     unsigned step_x = RSZ_REG(core, RSZ_STEP_X), step_y = RSZ_REG(core, RSZ_STEP_Y);
+    unsigned src_width = iw, src_height = ih, src_row_bytes = iw;
     MemoryRegion *ram = MACHINE(s)->ram;
     S5M2RszPlane sy, sc, dy, dc;
     g_autofree uint8_t *luma = NULL;
     g_autofree uint8_t *chroma = NULL;
 
-    /* V3.7 playback uses linear 8-bit Y and interleaved CbCr. The core
-     * pitches have 14 fractional bits, after its power-of-two reduction. */
+    /* The core pitches have 14 fractional bits, after its power-of-two
+     * reduction. Both modes use separate Y and interleaved CbCr planes. */
     if (!iw || !ih || !ow || !oh || iw > 0x3fff || ih > 0x3fff ||
         ow > 0x3fff || oh > 0x3fff || ((iw | ow) & 1) ||
-        source_format > 1 || target_format > 1 || reduce > 1 ||
+        source_format > 1 || target_format > 1 || reduce > (still_tile ? 3 : 1) ||
         !step_x || !step_y || step_x > 0xffff || step_y > 0xffff ||
-        (RSZ_REG(core, RSZ_CORE_INPUT) & 7) != input + 1 ||
-        RSZ_REG(core, RSZ_TRIM_X) || RSZ_REG(core, RSZ_TRIM_Y) ||
-        RSZ_REG(in, RSZ_PIC_WIDTH) != iw || RSZ_REG(in, RSZ_PIC_HEIGHT) != ih) {
+        RSZ_REG(core, RSZ_TRIM_X) || RSZ_REG(core, RSZ_TRIM_Y)) {
         return false;
     }
-    if (!s5m2_rsz_plane(ram, in, false, iw, ih, &sy) ||
-        !s5m2_rsz_plane(ram, in, true, iw, DIV_ROUND_UP(ih, in_vsub), &sc) ||
+    step_x <<= reduce;
+    step_y <<= reduce;
+    if (still_tile) {
+        /* The still memory port selects its core in the input trigger.
+         * The DMA image is wider than the tile programmed in that core. */
+        if (dma_width < iw || dma_width > 0x3fff ||
+            dma_height < ih || dma_height > 0x3fff || (dma_width & 1) ||
+            extract32(RSZ_REG(out, RSZ_CONTROL), 8, 3) != 0) {
+            return false;
+        }
+        src_width = MIN(dma_width, 1 + ((uint64_t)(ow - 1) * step_x + shift_x) / 0x4000);
+        src_height = MIN(dma_height, 1 + ((uint64_t)(oh - 1) * step_y + shift_y) / 0x4000);
+        src_row_bytes = ROUND_UP(src_width, 2);
+        if (packed) {
+            src_row_bytes = DIV_ROUND_UP(src_row_bytes, 3) * 4;
+        }
+    } else if (packed || (route & 7) != input + 1 ||
+               dma_width != iw || dma_height != ih) {
+        return false;
+    }
+    if (!s5m2_rsz_plane(ram, in, false, src_row_bytes, src_height, &sy) ||
+        !s5m2_rsz_plane(ram, in, true, src_row_bytes,
+                        DIV_ROUND_UP(src_height, in_vsub), &sc) ||
         !s5m2_rsz_plane(ram, out, false, ow, oh, &dy) ||
         !s5m2_rsz_plane(ram, out, true, ow, DIV_ROUND_UP(oh, out_vsub), &dc)) {
         return false;
@@ -4879,10 +4956,8 @@ static bool s5m2_rsz_convert(S5M2MachineState *s, unsigned input, unsigned outpu
     }
     memcpy(luma, sy.data, sy.length);
     memcpy(chroma, sc.data, sc.length);
-    step_x <<= reduce;
-    step_y <<= reduce;
     for (unsigned y = 0; y < oh; y++) {
-        size_t source_y = MIN(ih - 1, ((uint64_t)y * step_y + shift_y) >> 14);
+        size_t source_y = MIN(src_height - 1, ((uint64_t)y * step_y + shift_y) >> 14);
         const uint8_t *src_y = luma + source_y * sy.pitch;
         uint8_t *dest_y = dy.data + (size_t)y * dy.pitch;
         const uint8_t *src_c = chroma + (source_y / in_vsub) * sc.pitch;
@@ -4890,10 +4965,19 @@ static bool s5m2_rsz_convert(S5M2MachineState *s, unsigned input, unsigned outpu
         bool copy_chroma = y % out_vsub == 0;
 
         for (unsigned x = 0; x < ow; x++) {
-            unsigned source_x = MIN(iw - 1, ((uint64_t)x * step_x + shift_x) >> 14);
-            dest_y[x] = src_y[source_x];
+            unsigned source_x = MIN(src_width - 1, ((uint64_t)x * step_x + shift_x) >> 14);
+
+            dest_y[x] = packed ? s5m2_packed10_sample(src_y, source_x) >> 2 :
+                                src_y[source_x];
             if (copy_chroma && !(x & 1)) {
-                memcpy(dest_c + x, src_c + (source_x & ~1u), 2);
+                unsigned pair = source_x & ~1u;
+
+                if (packed) {
+                    dest_c[x] = s5m2_packed10_sample(src_c, pair) >> 2;
+                    dest_c[x + 1] = s5m2_packed10_sample(src_c, pair + 1) >> 2;
+                } else {
+                    memcpy(dest_c + x, src_c + pair, 2);
+                }
             }
         }
     }
@@ -4907,15 +4991,17 @@ static void s5m2_rsz_start(S5M2RszBank *bank, unsigned input, uint32_t trigger)
     S5M2MachineState *s = bank->machine;
     unsigned mask = extract32(trigger, 8, 5);
     uint32_t *in = s5m2_rsz_channel(bank, input);
+    uint32_t *blend = s->rsz[RSZ_BLEND_BANK].regs;
     uint32_t *out;
     unsigned output;
+    bool packed = extract32(RSZ_REG(in, RSZ_CONTROL), 8, 3) == 2;
 
-    /* The memory-to-memory commands observed in playback select one core. */
+    /* The observed memory-to-memory commands select one core. */
     if (!is_power_of_2(mask)) {
         return;
     }
     output = ctz32(mask);
-    if (!s5m2_rsz_convert(s, input, output)) {
+    if (!s5m2_rsz_convert(s, input, output, packed)) {
         return;
     }
     out = s5m2_rsz_channel(&s->rsz[1], output);
@@ -4923,6 +5009,12 @@ static void s5m2_rsz_start(S5M2RszBank *bank, unsigned input, uint32_t trigger)
     RSZ_REG(out, S5M2_RSZ_INT_FLAG) |= RSZ_OUTPUT_DONE;
     RSZ_REG(in, S5M2_RSZ_TRIGGER) = (trigger & ~3u) | 2;
     RSZ_REG(out, S5M2_RSZ_TRIGGER) = (RSZ_REG(out, S5M2_RSZ_TRIGGER) & ~3u) | 2;
+    /* V3.7 arms the blend channel before requesting the still tile. */
+    if (input == 2 && output == 3 && RSZ_REG(blend, RSZ_BLEND_TRIGGER) == 1 &&
+        RSZ_REG(blend, RSZ_BLEND_CTRL) == 2 && RSZ_REG(blend, RSZ_BLEND_SOURCE) == 0) {
+        RSZ_REG(blend, RSZ_BLEND_TRIGGER) = 2;
+        RSZ_REG(blend, RSZ_BLEND_INT_FLAG) |= RSZ_BLEND_DONE;
+    }
     s5m2_rsz_irq(s);
 }
 
@@ -4935,6 +5027,9 @@ static uint64_t s5m2_rsz_read(void *opaque, hwaddr off, unsigned size)
         /* IM_RSZ_{In,Out}_Get_Trg recognizes state 2 as stopped. */
         return (value & ~3U) | ((value & 3) == 1 ? 1 : 2);
     }
+    if (bank->index == RSZ_BLEND_BANK && off == RSZ_BLEND_STATUS) {
+        return (RSZ_REG(bank->regs, RSZ_BLEND_TRIGGER) & 3) == 1 ? 1 : 2;
+    }
     return value;
 }
 
@@ -4946,13 +5041,20 @@ static void s5m2_rsz_write(void *opaque, hwaddr off, uint64_t value,
 
     unsigned offset = off % S5M2_RSZ_CHANNEL_STRIDE;
 
-    if (bank->index < 2 && offset == S5M2_RSZ_INT_FLAG) {
+    bool blend = bank->index == RSZ_BLEND_BANK;
+
+    if (blend && offset == RSZ_BLEND_STATUS) {
+        return;
+    }
+    if ((bank->index < 2 && offset == S5M2_RSZ_INT_FLAG) ||
+        (blend && offset == RSZ_BLEND_INT_FLAG)) {
         *reg &= ~value;
         s5m2_rsz_irq(bank->machine);
         return;
     }
     *reg = value;
-    if (bank->index < 2 && offset == RSZ_INT_ENABLE) {
+    if ((bank->index < 2 && offset == RSZ_INT_ENABLE) ||
+        (blend && offset == RSZ_BLEND_INT_ENABLE)) {
         s5m2_rsz_irq(bank->machine);
     }
     if (bank->index == 0 && offset == S5M2_RSZ_TRIGGER && (value & 3) == 1) {
@@ -6493,11 +6595,6 @@ static uint64_t s5m2_dce_address(const uint32_t *regs, uint32_t offset)
     return 0x400000000ULL | ((base + offset) & 0x7fffffff);
 }
 
-static unsigned s5m2_dce_sample(const uint8_t *line, unsigned col)
-{
-    return ldl_le_p(line + (col / 3) * 4) >> ((col % 3) * 10) & 0x3ff;
-}
-
 static bool s5m2_dce_process(S5M2IpuRegisters *bank)
 {
     S5M2Ipu *ipu = bank->ipu;
@@ -6553,7 +6650,7 @@ static bool s5m2_dce_process(S5M2IpuRegisters *bank)
                 if (col >= in_width) {
                     input_col = in_width - (chroma ? 2 - (col & 1) : 1);
                 }
-                packed |= s5m2_dce_sample(input, input_col) << (lane * 10);
+                packed |= s5m2_packed10_sample(input, input_col) << (lane * 10);
             }
             stl_le_p(output + word * 4, packed);
         }
@@ -6684,6 +6781,7 @@ static void s5m2_create_rsz(S5M2MachineState *s, MemoryRegion *sysmem)
         { "s5m2.rsz-input",  0x16421000, 3 },
         { "s5m2.rsz-output", 0x16422000, 5 },
         { "s5m2.rsz-core",   0x16423000, 5 },
+        { "s5m2.rsz-blend",  0x1642c000, 1 },
     };
 
     s->rsz_irq = qemu_allocate_irq(s5m2_rtos_peripheral_irq, s,

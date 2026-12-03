@@ -34,7 +34,17 @@ NAND 介质采用原厂升级器的分区边界。固件从第一个分区读取
 
 V3.7 启动时，固件在目标 CPU 的 `GICR_NSACR` 中授权了 SGI 15。原先 QEMU 提前丢弃 Linux CPU3 发给 RTOS CPU2 的这个通知。S5M2 的 GIC 模型现按目标 CPU 的授权处理这一类中断。实测 RTOS 启动状态到达阶段 5，卡槽 1 出现 SD 初始化和扇区读取，已有 JPEG 可以回放。[Arm GIC 规范 IHI 0069E 表 9-14](https://documentation-service.arm.com/static/6012f19b4ccc190e5e681252#page=176)
 
-在独立的可写卡上选择照片 P 档、单拍后，原厂键扫收到了半按和全按。退出 QEMU 后检查 FAT32，预置照片的卡只保留原来的一张 JPEG，空卡上没有新 JPEG。另一轮在运行中逐次读取 FAT，实测全按前只有 `DCIM`，全按后约 1.3 秒固件建出 `DCIM/100_PANA`，关机后目录里仍无照片。两张卡均有相机写入的 `PRIVATE` 数据库。快门生成新照片的测试未通过。[影像管线的测试记录](development-notes.md)
+## 验证拍摄并回放新照片
+
+首次准备好前面的原厂 Loader1 分区和 NAND 镜像后，从模拟器根目录运行以下命令。测试为每次冷启动新建一张空白可写卡，操作原厂 P 档单拍，再从 FAT32 提取原厂写入的 `DCIM/100_PANA/P1000001.JPG`。它用 `djpeg` 独立解码照片，重新用同一张卡冷启动，并核对原厂 LCD 的回放图标及照片像素。
+
+```sh
+python3 emulator/tests/stock-capture.py
+```
+
+可以用 `--djpeg PATH` 指定已有的 libjpeg-turbo 解码程序。使用 `--observe` 可在核对后保留 QEMU 回放窗口。结果和每次尝试的卡镜像保存在 `work/stock-capture/run-*`。新照片为 6000×4000 的原厂 JPEG，FAT32 文件包含原厂 EXIF、缩略图和预览图。JPEG 结束标记之后可有相机写入的扇区填充。测试场景来自随库的合成图像输入包，涉及传感器编码输出、部分 ISP 中间结果和理想镜头校正。状态与时序的仿真范围见[影像管线记录](development-notes.md)。
+
+若要自己操作，把启动命令的 `--menu` 换成 `--test-scene` 并保留 `--observe`。默认新建一张空白可写卡，并把卡保存在输出目录。显式指定 `--card FILE` 可把照片写到所选镜像。完成首次开机设置后，按 `P` 切到照片 P 档，按 `1` 选单拍，按住空格半按快门，再按 `F` 全按。按 Backspace 进入回放。拍摄依赖原厂传感器同步，偶尔需要重新冷启动后重试。普通 Loader1 启动仍可独立复现原厂引导和已有照片回放。
 
 | 原厂代码的行为 | 如何核对 |
 | --- | --- |

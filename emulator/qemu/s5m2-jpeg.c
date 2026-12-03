@@ -33,6 +33,7 @@ enum {
 #define J_CORE_END    BIT(31)
 #define J_DMA_DONE    (BIT(15) | BIT(14))
 #define J_DMA_ERROR   BIT(18)
+#define J_DMA_COMMAND (BIT(15) | BIT(14))
 
 static void jpeg_irq_update(S5M2Jpeg *j)
 {
@@ -284,6 +285,10 @@ static void jpeg_encode(S5M2Jpeg *j)
     unsigned chroma_vsub = JREG(j, J_MODE) & 3;
     size_t bytes = jpeg_encode_frame(j, chroma_vsub);
 
+    /* The next request reads and updates DMA configuration before issuing
+     * another start. A completed command must not arm that update. */
+    JREG(j, J_INPUT) &= ~J_DMA_COMMAND;
+    JREG(j, J_OUTPUT) &= ~J_DMA_COMMAND;
     JREG(j, J_BYTE_COUNT) = bytes;
     if (bytes) {
         JREG(j, J_Y_LINES) = JREG(j, J_HEIGHT);
@@ -428,6 +433,8 @@ static void jpeg_write(void *opaque, hwaddr off, uint64_t value, unsigned size)
         JREG(j, J_COMMAND) = 0;
         JREG(j, J_CORE_STATUS) = 0;
         JREG(j, J_IRQ_STATUS) = 0;
+        JREG(j, J_INPUT) &= ~J_DMA_COMMAND;
+        JREG(j, J_OUTPUT) &= ~J_DMA_COMMAND;
         jpeg_irq_update(j);
         return;
     }

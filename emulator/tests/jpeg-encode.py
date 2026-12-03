@@ -79,6 +79,18 @@ def check(q):
     reg(0x480, 1 << 14)
     assert reg(0x480) == 0
 
+    # The stock driver updates DMA settings using a read-modify-write before
+    # it arms the next request. That update must leave the stream untouched.
+    write(stream, untouched)
+    reg(0x404, reg(0x404) & ~3 | 1)
+    assert reg(0x404) == 0x0d and reg(0x400) == 0x0c
+    assert reg(0x480) == 0 and read(stream, len(untouched)) == untouched
+    reg(0x400, 0x400c)
+    reg(0x404, 0x400d)
+    assert reg(0x2c) == 0x10
+    reg(0x2c, 0)
+    assert reg(0x20) == count and read(stream, count) == data[:count]
+
     # Decode the bytes through the separate native playback entry point.
     reg(4, 1 << 31)
     reg(0, 0x38)

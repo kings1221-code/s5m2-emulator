@@ -2723,7 +2723,8 @@ static void s5m2_sd_diag_write(void *opaque, hwaddr off, uint64_t val,
             d->int_clk_stable_seen = false;
             d->prnsts_read = false;
         }
-    } else if (off == 0x2f && size == 1 && (val & 0x1)) {
+    } else if ((off == 0x2e && size == 2 && (val & 0x0100)) ||
+               (off == 0x2f && size == 1 && (val & 0x1))) {
         d->int_clk_stable_seen = false;
         d->prnsts_read = false;
     }

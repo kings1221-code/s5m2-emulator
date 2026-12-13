@@ -157,6 +157,29 @@ def test_sdhci_and_clock_diagnostics(qemu):
                 assert snippet in log_text, f'missing {snippet!r} in:\n{log_text}'
 
 
+def test_reset_all_access_widths(qemu):
+    for reset in ('writeb 0x1982002f 0x01', 'writel 0x1982002c 0x01000000',
+                  'writew 0x1982002e 0x0100'):
+        with tempfile.TemporaryDirectory() as temp:
+            extra = ['-d', 'guest_errors', '-drive', 'if=sd,index=0']
+            with qtest_board(qemu, Path(temp), extra_args=extra) as (q, _, log):
+                q('readl 0x19820024')
+                q('writel 0x1982002c 1')
+                clk = q('readl 0x1982002c')
+                assert clk & 2, reset
+                q(reset)
+                clk = q('readl 0x1982002c')
+                assert not (clk & 3), reset
+                assert 's5m2: sd1 ' not in log.read_text(), reset
+
+                # Polling before RESET_ALL cannot satisfy either check.
+                q('writel 0x1982002c 7')
+                q('writel 0x1982000c 0x113a0010')
+                warnings = log.read_text()
+                assert 's5m2: sd1 CLKCON write' in warnings, reset
+                assert 's5m2: sd1 CMD17 issued' in warnings, reset
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--qemu', type=Path, default=DEFAULT_QEMU)
@@ -164,6 +187,7 @@ def main():
     test_milbeaut_masked_gpio(args.qemu)
     test_cold_boot_keys_and_slot2_cd(args.qemu)
     test_sdhci_and_clock_diagnostics(args.qemu)
+    test_reset_all_access_widths(args.qemu)
     print('GPIO write-masks, cold-boot state, and SDHCI diagnostics OK')
 
 

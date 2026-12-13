@@ -7749,6 +7749,9 @@ static uint64_t s5m2_doorbell_read(void *opaque, hwaddr off, unsigned size)
         }
     }
     memcpy(&v, s5m2_doorbell_ram + off, size);
+    if (ms->loader1_board && (off == 0x101c || off == 0x1030)) {
+        v = off == 0x101c ? 0x0ff9 : 0x0f7f;
+    }
     if (ms->camera_key_inputs) {
         switch (off) {
         case 0x1018:
@@ -7808,6 +7811,13 @@ static uint64_t s5m2_doorbell_read(void *opaque, hwaddr off, unsigned size)
 
             v = deposit64(v, i ? 4 : 0, 1, !inserted);
         }
+    }
+    /* External switches drive inputs only. */
+    if (ms->loader1_board && (off == 0x101c || off == 0x1030)) {
+        uint32_t ddr = ldl_le_p(s5m2_doorbell_ram + off + 0x100);
+        uint32_t latch = ldl_le_p(s5m2_doorbell_ram + off);
+
+        v = (v & ~ddr) | (latch & ddr);
     }
     if (off >= S5M2_SSG_DELAY_TRIGGER &&
         off < S5M2_SSG_DELAY_TRIGGER +
@@ -7901,6 +7911,10 @@ static void s5m2_doorbell_reset(void *opaque)
     S5M2MachineState *ms = opaque;
 
     memset(s5m2_doorbell_ram + 0x1000, 0, 0x500);
+    if (ms->loader1_board) {
+        stl_le_p(s5m2_doorbell_ram + 0x1330, 0xbb);
+        stl_le_p(s5m2_doorbell_ram + 0x1430, 0x33);
+    }
     ms->sd_ctrl_dirty_mask = 0;
     ms->sd_ctrl_clkstop1 = 0;
     ms->sd_ctrl_clksel1 = 0;

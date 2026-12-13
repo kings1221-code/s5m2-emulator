@@ -312,7 +312,7 @@ static const uint32_t s5m2_rtos_tramp[] = {
 #define S5M2_GIC_INTERNAL    32
 #define S5M2_NUM_IRQ         (S5M2_GIC_INTERNAL + S5M2_NUM_SPI)
 #define S5M2_COMMEM_BASE     0x4AC000000ULL
-#define S5M2_RTOS_COUNTER    0x0D140008ULL
+#define S5M2_RTOS_COUNTER    0x0D140000ULL
 #define S5M2_RTOS_COUNTER_HZ 24000000U
 #define S5M2_RTOS_TICK_BASE  0x0E0000C0ULL
 #define S5M2_APP_TIMER_BASE  0x0E000000ULL
@@ -1261,19 +1261,76 @@ static const MemoryRegionOps s5m2_unknown_ops = {
     .valid.max_access_size = 8,
 };
 
-static uint64_t s5m2_rtos_counter_read(void *opaque, hwaddr offset,
-                                      unsigned size)
-{
-    uint64_t ticks = muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
-                              S5M2_RTOS_COUNTER_HZ, NANOSECONDS_PER_SECOND);
+typedef struct S5M2Counter {
+    uint64_t count;
+    uint64_t start_ns;
+    uint32_t control;
+    uint32_t frequency;
+    bool cold;
+} S5M2Counter;
 
-    return (uint32_t)(ticks >> (offset * 8));
+static void s5m2_counter_reset(void *opaque)
+{
+    S5M2Counter *c = opaque;
+
+    c->count = 0;
+    c->start_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    /* A direct RTOS boot skips both Boot ROM and Loader1 setup. */
+    c->control = c->cold ? 0 : 3;
+    c->frequency = c->cold ? 0 : S5M2_RTOS_COUNTER_HZ;
+}
+
+static uint64_t s5m2_counter_ticks(S5M2Counter *c)
+{
+    uint64_t ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - c->start_ns;
+
+    return c->count + ((c->control & 1) ?
+           muldiv64(ns, S5M2_RTOS_COUNTER_HZ, NANOSECONDS_PER_SECOND) : 0);
+}
+
+static uint64_t s5m2_rtos_counter_read(void *opaque, hwaddr offset,
+                                       unsigned size)
+{
+    S5M2Counter *c = opaque;
+
+    switch (offset) {
+    case 0:
+        return c->control;
+    case 8:
+        return (uint32_t)s5m2_counter_ticks(c);
+    case 12:
+        return s5m2_counter_ticks(c) >> 32;
+    case 0x20:
+        return c->frequency;
+    default:
+        return 0;
+    }
 }
 
 static void s5m2_rtos_counter_write(void *opaque, hwaddr offset,
                                     uint64_t value, unsigned size)
 {
-    /* The counter registers are read-only. */
+    S5M2Counter *c = opaque;
+
+    switch (offset) {
+    case 0:
+        if ((c->control ^ value) & 1) {
+            c->count = s5m2_counter_ticks(c);
+            c->start_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        }
+        c->control = value;
+        break;
+    case 8:
+    case 12:
+        if (!(c->control & 1)) {
+            c->count = deposit64(c->count, (offset - 8) * 8, 32, value);
+        }
+        break;
+    case 0x20:
+        /* Frequency identification register, not a clock divider. */
+        c->frequency = value;
+        break;
+    }
 }
 
 static const MemoryRegionOps s5m2_rtos_counter_ops = {
@@ -2411,6 +2468,7 @@ typedef struct S5M2MachineState {
     MemoryRegion bootrom;
     MemoryRegion bootrom_alias;
     MemoryRegion rtos_payload;
+    S5M2Counter counter;
     MemoryRegion nand_status;
     MemoryRegion nand_layout;
     MemoryRegion nand_id;
@@ -8515,10 +8573,11 @@ static void s5m2_init(MachineState *machine)
     if (rtos_board) {
         static MemoryRegion rtos_counter;
 
-        /* The firmware polls the 64-bit free-running counter in delay loops. */
+        s->counter.cold = loader1_board;
+        qemu_register_reset(s5m2_counter_reset, &s->counter);
         memory_region_init_io(&rtos_counter, OBJECT(machine),
-                              &s5m2_rtos_counter_ops, NULL,
-                              "s5m2.rtos-counter", 8);
+                              &s5m2_rtos_counter_ops, &s->counter,
+                              "s5m2.rtos-counter", 0x24);
         memory_region_add_subregion_overlap(sysmem, S5M2_RTOS_COUNTER,
                                             &rtos_counter, 1);
         s5m2_create_nand_geometry(s, sysmem);
@@ -9148,6 +9207,7 @@ static void s5m2_machine_finalize(Object *obj)
 {
     S5M2MachineState *s = S5M2_MACHINE(obj);
 
+    qemu_unregister_reset(s5m2_counter_reset, &s->counter);
     for (unsigned ch = 0; ch < ARRAY_SIZE(s->imaging_timer); ch++) {
         s5m2_tick_destroy(&s->imaging_timer[ch]);
     }

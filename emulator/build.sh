@@ -40,7 +40,7 @@ for patch_file in "$HERE/qemu/arm-board-smc.patch" "$HERE/qemu/arm-gic-sgi1r.pat
     )
 done
 for model in s5m2.c s5m2-jpeg.c s5m2-jpeg.h s5m2-decomp.c s5m2-decomp.h \
-             s5m2-griffon.c s5m2-griffon.h s5m2-loader1-cpu.h s5m2-loader1-ddr.h \
+             s5m2-griffon.c s5m2-griffon.h s5m2-tiga.c s5m2-tiga.h s5m2-loader1-cpu.h s5m2-loader1-ddr.h \
              s5m2-loader1-dramc.h s5m2-sensor-rx.h s5m2-sen-raw.h s5m2-statistics.h s5m2-image-spi.h s5m2-shutter.h; do
     if ! cmp -s "$HERE/qemu/$model" "$QEMU_SOURCE/hw/arm/$model"; then
         cp "$HERE/qemu/$model" "$QEMU_SOURCE/hw/arm/$model"
@@ -66,7 +66,7 @@ block = (
     "  s5m2_ffmpeg_deps = [declare_dependency(compile_args: ['-DS5M2_HAVE_FFMPEG=1'], "
     "dependencies: [s5m2_avcodec, s5m2_avutil])]\n"
     "endif\n"
-    + prefix + "[files('s5m2.c', 's5m2-jpeg.c', 's5m2-decomp.c', 's5m2-griffon.c'), "
+    + prefix + "[files('s5m2.c', 's5m2-jpeg.c', 's5m2-decomp.c', 's5m2-griffon.c', 's5m2-tiga.c'), "
                "dependency('libturbojpeg'), dependency('libjpeg')] + s5m2_ffmpeg_deps)\n"
 )
 if block not in text:

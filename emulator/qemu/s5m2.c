@@ -23,6 +23,7 @@
 #include "s5m2-jpeg.h"
 #include "s5m2-decomp.h"
 #include "s5m2-griffon.h"
+#include "s5m2-tiga.h"
 #include <math.h>
 #include <sys/mman.h>
 #include "qemu/bswap.h"
@@ -2523,6 +2524,7 @@ typedef struct S5M2MachineState {
     S5M2Jpeg jpeg;
     S5M2Decomp decomp;
     S5M2Griffon griffon;
+    S5M2Tiga tiga;
     MemoryRegion iefw_sram;
     S5M2ZoomWritePorts zoom_ports;
     S5M2Tdnr tdnr;
@@ -9140,6 +9142,16 @@ static void s5m2_init(MachineState *machine)
             }
             s5m2_griffon_init(&s->griffon, OBJECT(s), sysmem,
                               S5M2_GRIFFON_BASE, griffon_irqs);
+
+            {
+                qemu_irq tiga_irqs[S5M2_TIGA_NUM_IRQS];
+                for (unsigned i = 0; i < S5M2_TIGA_NUM_IRQS; i++) {
+                    tiga_irqs[i] = qemu_allocate_irq(s5m2_rtos_peripheral_irq, s,
+                                                     S5M2_TIGA_SPI_BASE + i);
+                }
+                s5m2_tiga_init(&s->tiga, OBJECT(s), sysmem,
+                               S5M2_TIGA_BASE, tiga_irqs);
+            }
         }
         s5m2_create_adc(s, sysmem);
         s5m2_create_i2c(s, sysmem);
